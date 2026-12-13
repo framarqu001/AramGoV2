@@ -245,6 +245,7 @@ CACHES = {
 if TESTING:
     CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}}
     RIOT_RATE_LIMITS = []  # tested explicitly with override_settings
+    RIOT_API_KEY = RIOT_API_KEY or 'RGAPI-test-placeholder'  # tests never call Riot; CI has no key
     CELERY_TASK_ALWAYS_EAGER = True
 
 LOGGING = {
