@@ -1,6 +1,5 @@
 import logging
 
-import requests
 from collections import Counter
 
 from django.core.cache import cache
@@ -9,18 +8,17 @@ from django.db import connection
 from django.db.models import Prefetch
 from django.http import Http404, HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import render
-from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_POST
-from riotwatcher import ApiError
 
 from match_history.models import (
     AccountStats, ChampionStatsPatch, Match, Participant, Summoner, SummonerChampionStats, patch_sort_key,
 )
 from match_history.tasks import AUTO_REFRESH_AFTER, queue_full_import, queue_update
-from match_history.util.populate_data import SummonerManager, normalize
-from match_history.util.riot import RiotAuthError
+from match_history.util import identity
+from match_history.util.identity import RiotUnavailable, SummonerNotFound
+from match_history.util.populate_data import normalize
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +38,6 @@ NOT_FOUND_MESSAGE = "We couldn't find that summoner. Check the name and tag, for
 BAD_ID_MESSAGE = "Enter a Riot ID with a tag, for example Name#NA1."
 RIOT_DOWN_MESSAGE = "Riot's servers aren't responding right now. Please try again in a few minutes."
 SLOW_DOWN_MESSAGE = "Too many searches. Please wait a minute and try again."
-
-
-class RiotUnavailable(Exception):
-    """Riot's API refused or failed the request (expired key, rate limit, outage)."""
-
-
-class SummonerNotFound(Exception):
-    pass
 
 
 class RateLimited(Exception):
@@ -130,7 +120,7 @@ def details(request, game_name: str, tag: str):
     if riot_id is None:
         return _error_page(request, 404, NOT_FOUND_MESSAGE)
     try:
-        summoner = _find_or_import_summoner(request, *riot_id)
+        summoner = _find_summoner(request, *riot_id)
     except SummonerNotFound:
         return _error_page(request, 404, NOT_FOUND_MESSAGE)
     except RiotUnavailable:
@@ -138,13 +128,18 @@ def details(request, game_name: str, tag: str):
     except RateLimited:
         return _error_page(request, 429, SLOW_DOWN_MESSAGE)
 
+    # Renamed player (or a link with their old name): send everyone to the current name.
+    canonical = (summoner.normalized_game_name, summoner.normalized_tag_line)
+    if all(canonical) and canonical != riot_id:
+        return HttpResponseRedirect(_profile_url(summoner))
+
     if summoner.being_parsed:
         return render(request, 'match_history/details.html', {"task_id": summoner.task_id, "summoner": summoner})
 
     is_ajax = request.headers.get('x-requested-with') == 'XMLHttpRequest'
     section = request.GET.get('section')
     if is_ajax and section == 'update':
-        return update_page(summoner)
+        return JsonResponse({'ok': True})  # older cached pages call this before reloading
     if not is_ajax:
         _note_profile_view(summoner)
 
@@ -159,9 +154,6 @@ def details(request, game_name: str, tag: str):
         return render(request, 'match_history/match_list.html', {"matches": _build_match_rows(summoner, page)})
 
     page_obj = paginator.get_page(page_number)
-    # A full page shows every game, so none are "new" for the Update button any more
-    # (background refreshes mark the games they add as new).
-    Match.objects.filter(participants__summoner=summoner, new_match=True).update(new_match=False)
     summoner_champion_stats = list(_get_champions_queryset(summoner))
     main_champ = summoner_champion_stats[0].champion if summoner_champion_stats else None
 
@@ -187,13 +179,15 @@ def summoner(request):
         return _error_page(request, 400, BAD_ID_MESSAGE)
 
     try:
-        _find_or_import_summoner(request, *riot_id)
+        summoner = _find_summoner(request, *riot_id)
     except SummonerNotFound:
         return _error_page(request, 404, NOT_FOUND_MESSAGE)
     except RiotUnavailable:
         return _error_page(request, 503, RIOT_DOWN_MESSAGE)
     except RateLimited:
         return _error_page(request, 429, SLOW_DOWN_MESSAGE)
+    if all((summoner.normalized_game_name, summoner.normalized_tag_line)):
+        return HttpResponseRedirect(_profile_url(summoner))
     return HttpResponseRedirect(reverse("match_history:details", args=riot_id))
 
 
@@ -215,61 +209,46 @@ def champions(request):
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-def update_page(summoner):
-    account_stats = _get_account_stats(summoner)
-    data = {
-        'account_summary': render_to_string('match_history/account_summary.html', {'account_stats': account_stats}),
-        'snowballs': render_to_string('match_history/snowballs.html', {'account_stats': account_stats}),
-        'champion_list': render_to_string('match_history/champ_list.html', {
-            'champion_stats': _get_champion_stats_data(list(_get_champions_queryset(summoner)))}),
-        'recent_list': render_to_string('match_history/recent_list.html', {'recent_list': _get_recent(summoner)}),
-        'match_list': render_to_string('match_history/match_list.html', {'matches': _get_new_match_data(summoner)}),
-    }
-    return JsonResponse(data)
+def _profile_url(summoner):
+    return reverse("match_history:details", args=[summoner.normalized_game_name, summoner.normalized_tag_line])
 
 
-def _find_or_import_summoner(request, game_name, tag):
-    """Return the summoner for a normalized Riot ID, starting a full import if we've never seen them.
+def _find_summoner(request, game_name, tag):
+    """The player who owns this normalized Riot ID, starting a full import if we only know part of their games.
 
-    Raises SummonerNotFound if Riot doesn't know the ID, RiotUnavailable if Riot's API failed, and
-    RateLimited if this client is making too many new lookups. Misses are cached so repeated requests
-    for made-up names don't hit the Riot API.
+    Recently confirmed names are answered from the database. Otherwise Riot is asked (handling renames and
+    API-key changes, see util/identity.py). If Riot can't be asked right now we fall back to what we have.
+    Raises SummonerNotFound, RiotUnavailable or RateLimited.
     """
-    summoner = Summoner.objects.filter(normalized_game_name=game_name, normalized_tag_line=tag).first()
-    if summoner:
-        return summoner
-
-    miss_key = f"summoner-miss-{game_name}-{tag}"
-    if cache.get(miss_key):
-        raise SummonerNotFound()
-    if cache.get("riot-api-down"):
-        raise RiotUnavailable()
-    if _over_rate_limit(request, "lookup", LOOKUP_RATE_LIMIT):
-        raise RateLimited()
-
-    try:
-        # attempts=1: a visitor gets an answer now; background imports do the retrying.
-        summoner = SummonerManager("americas", "na1", attempts=1).create_summoner(game_name, tag)
-    except RiotAuthError as err:
-        logger.error("Riot rejected the API key looking up %s#%s: %s", game_name, tag, err)
-        cache.set("riot-api-down", True, timeout=RIOT_DOWN_CACHE_SECONDS)
-        raise RiotUnavailable()
-    except ApiError as err:
-        status = getattr(getattr(err, "response", None), "status_code", None)
-        if status == 404:
-            logger.info("%s#%s not found on Riot servers", game_name, tag)
-            cache.set(miss_key, True, timeout=NOT_FOUND_CACHE_SECONDS)
+    summoner = identity.fresh_match(game_name, tag)
+    if summoner is None:
+        miss_key = f"summoner-miss-{game_name}-{tag}"
+        if cache.get(miss_key):
             raise SummonerNotFound()
-        # 401/403 = expired or invalid RIOT_API_KEY, 429 = rate limited, 5xx = Riot outage.
-        logger.error("Riot API error %s looking up %s#%s: %s", status, game_name, tag, err)
-        if status in (401, 403) or (status or 0) >= 500:
-            cache.set("riot-api-down", True, timeout=RIOT_DOWN_CACHE_SECONDS)
-        raise RiotUnavailable()
-    except requests.RequestException as err:
-        logger.error("Could not reach Riot API looking up %s#%s: %s", game_name, tag, err)
-        raise RiotUnavailable()
+        known = identity.candidates_for(game_name, tag)
+        riot_down = cache.get("riot-api-down")
+        if riot_down or _over_rate_limit(request, "lookup", LOOKUP_RATE_LIMIT):
+            if known:
+                summoner = known[0]
+            elif riot_down:
+                raise RiotUnavailable()
+            else:
+                raise RateLimited()
+        else:
+            try:
+                summoner = identity.resolve_riot_id(game_name, tag)
+            except SummonerNotFound:
+                logger.info("%s#%s not found on Riot servers", game_name, tag)
+                cache.set(miss_key, True, timeout=NOT_FOUND_CACHE_SECONDS)
+                raise
+            except RiotUnavailable as err:
+                # Expired key, rate limit or outage: stop asking for a minute.
+                logger.error("Riot unavailable looking up %s#%s: %s", game_name, tag, err)
+                cache.set("riot-api-down", True, timeout=RIOT_DOWN_CACHE_SECONDS)
+                raise
 
-    queue_full_import(summoner)
+    if not summoner.full_import_done and not summoner.being_parsed:
+        queue_full_import(summoner)
     return summoner
 
 
@@ -332,13 +311,6 @@ def _build_match_rows(summoner, matches):
         kda = (main_participant.kills + main_participant.assists) / deaths if deaths else 0
         cs_min = main_participant.creep_score / (match.game_duration / 60) if match.game_duration > 0 else 0
         rows.append((match, main_participant, blue_team, red_team, {"kda": f"{kda:.2f}", "cs_min": f"{cs_min:.1f}"}))
-    return rows
-
-
-def _get_new_match_data(summoner):
-    matches = list(_get_match_queryset(summoner).filter(new_match=True))
-    rows = _build_match_rows(summoner, matches)
-    Match.objects.filter(pk__in=[m.pk for m in matches]).update(new_match=False)
     return rows
 
 
@@ -408,6 +380,7 @@ def _get_account_stats(summoner):
         **_averages(account_stats),
         "snowballs_hitrate": account_stats.get_snowball_percent(),
         'snowballs_thrown': account_stats.snowballs_thrown,
+        'year': account_stats.year,
     }
 
 

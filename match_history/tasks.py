@@ -11,7 +11,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from match_history.models import Summoner
-from match_history.util.populate_data import MatchManager
+from match_history.util.populate_data import MatchManager, PuuidInvalid, SummonerManager
 
 logger = logging.getLogger(__name__)
 
@@ -49,14 +49,26 @@ def queue_full_import(summoner):
     return task
 
 
+def _import(task, summoner, method_name):
+    if method_name == "process_matches":
+        Summoner.objects.filter(pk=summoner.pk).update(being_parsed=True, parse_started_at=timezone.now())
+    match_builder = MatchManager("americas", "na1", summoner)
+    return getattr(match_builder, method_name)(progress_recorder=ProgressRecorder(task))
+
+
 def _run(task, summoner_id, method_name):
+    from match_history.util import identity  # avoid an import cycle at module load
+
     summoner = None
     try:
         summoner = Summoner.objects.get(puuid=summoner_id)
-        if method_name == "process_matches":
-            Summoner.objects.filter(pk=summoner.pk).update(being_parsed=True, parse_started_at=timezone.now())
-        match_builder = MatchManager("americas", "na1", summoner)
-        getattr(match_builder, method_name)(progress_recorder=ProgressRecorder(task))
+        try:
+            return _import(task, summoner, method_name)
+        except PuuidInvalid:
+            # Stored under an earlier API key: find the player's current puuid and carry on with it.
+            logger.warning("puuid %s is from another API key; migrating %s", summoner.pk, summoner.get_full_name())
+            summoner = identity.migrate_puuid(summoner)
+            return _import(task, summoner, method_name)
     except Summoner.DoesNotExist:
         logger.warning("Summoner with id %s does not exist", summoner_id)
     except Exception:
@@ -75,8 +87,8 @@ def process_matches(self, summoner_id):
 
 @shared_task(bind=True)
 def update_matches(self, summoner_id):
-    """Import a summoner's 20 most recent ARAM games."""
-    _run(self, summoner_id, "last_20")
+    """Import a summoner's 20 most recent ARAM games. Returns how many were new."""
+    return len(_run(self, summoner_id, "last_20") or [])
 
 
 # ---------------------------------------------------------------------- scheduled jobs (see CELERY_BEAT_SCHEDULE)
@@ -127,3 +139,38 @@ def recover_stuck_imports():
 def refresh_assets():
     """Load new champions/items/runes when Riot ships a patch."""
     call_command("populate_assets", if_changed=True)
+
+
+NAME_REFRESH_BATCH = 30
+
+
+@shared_task(**SCHEDULED)
+def refresh_names(batch=NAME_REFRESH_BATCH):
+    """Keep Riot IDs current for players people look at, and move old-key puuids to the current key."""
+    from match_history.util import identity
+
+    now = timezone.now()
+    due = (Summoner.objects
+           .filter(last_viewed__gte=now - ACTIVE_WINDOW, being_parsed=False)
+           .filter(Q(name_checked_at__isnull=True) | Q(name_checked_at__lt=now - identity.NAME_RECHECK_AFTER))
+           .order_by('name_checked_at')[:batch])
+    manager = SummonerManager()
+    refreshed = migrated = 0
+    for summoner in due:
+        try:
+            identity.refresh_name(summoner, manager)
+            refreshed += 1
+        except PuuidInvalid:
+            try:
+                identity.migrate_puuid(summoner, manager)
+                migrated += 1
+            except identity.SummonerNotFound:
+                logger.warning("Can't migrate %s: old-key puuid and their Riot ID changed too", summoner.pk)
+        except identity.RiotUnavailable:
+            logger.warning("Riot unavailable; stopping name refresh for this run")
+            break
+        except Exception:
+            logger.exception("Name refresh failed for %s", summoner.pk)
+    if refreshed or migrated:
+        logger.info("Names refreshed: %d, puuids migrated: %d", refreshed, migrated)
+    return refreshed + migrated

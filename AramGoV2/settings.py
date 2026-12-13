@@ -42,6 +42,21 @@ ALLOWED_HOSTS = env_list('DJANGO_ALLOWED_HOSTS', 'localhost')
 
 RIOT_API_KEY = os.getenv('RIOT_API_KEY')
 
+
+def parse_rate_limits(value):
+    """'18:1,95:120' -> [(18, 1), (95, 120)]: requests per window in seconds."""
+    limits = []
+    for pair in value.split(','):
+        if pair.strip():
+            count, seconds = pair.split(':')
+            limits.append((int(count), int(seconds)))
+    return limits
+
+
+# Shared across all workers. Defaults sit just under a development/personal key's 20/s and 100/2min.
+# A production key has much higher limits: set RIOT_RATE_LIMITS to match it.
+RIOT_RATE_LIMITS = parse_rate_limits(os.getenv('RIOT_RATE_LIMITS', '18:1,95:120'))
+
 CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS', 'https://aram-go.com,https://www.aram-go.com')
 
 # Secure cookies in production; plain http in local development would otherwise drop them.
@@ -217,6 +232,7 @@ CELERY_BEAT_SCHEDULE = {
     'refresh-active-summoners': {'task': 'match_history.tasks.refresh_active_summoners', 'schedule': 15 * 60},
     'recover-stuck-imports': {'task': 'match_history.tasks.recover_stuck_imports', 'schedule': 10 * 60},
     'refresh-assets': {'task': 'match_history.tasks.refresh_assets', 'schedule': 6 * 60 * 60},
+    'refresh-names': {'task': 'match_history.tasks.refresh_names', 'schedule': 30 * 60},
 }
 
 # Cache
@@ -228,6 +244,7 @@ CACHES = {
 }
 if TESTING:
     CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}}
+    RIOT_RATE_LIMITS = []  # tested explicitly with override_settings
     CELERY_TASK_ALWAYS_EAGER = True
 
 LOGGING = {

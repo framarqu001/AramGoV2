@@ -5,7 +5,8 @@ from unittest.mock import MagicMock, patch
 import requests
 from django.core.cache import cache
 from django.db import connection
-from django.test import TestCase
+from django.db.models import F
+from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
@@ -16,11 +17,50 @@ from match_history.models import (
     AccountStats, Champion, ChampionStatsPatch, Item, Match, Participant, ProfileIcon, Rune, Summoner,
     SummonerChampionStats, SummonerSpell,
 )
-from match_history.tasks import process_matches, recover_stuck_imports, refresh_active_summoners
-from match_history.util.populate_data import MatchManager, _convert_stamp
-from match_history.util.riot import RiotAuthError, call_riot
+from match_history.tasks import process_matches, recover_stuck_imports, refresh_active_summoners, refresh_names
+from match_history.util.populate_data import MatchManager, PuuidInvalid, _convert_stamp
+from match_history.util.riot import RiotAuthError, RiotBusy, acquire, call_riot
 
 GAME_START_MS = 1_725_000_000_000  # 2024-08-30
+
+
+def riot_error(status):
+    return ApiError(str(status), response=MagicMock(status_code=status, headers={}))
+
+
+class FakeRiot:
+    """Stands in for SummonerManager: accounts by puuid, puuids from an old API key, or a blanket error."""
+
+    def __init__(self):
+        self.accounts = {}          # puuid -> (gameName, tagLine)
+        self.old_key_puuids = set()  # Riot answers 400 for these
+        self.error = None
+        self.calls = 0
+
+    def _check(self):
+        self.calls += 1
+        if self.error:
+            raise self.error
+
+    def account_by_riot_id(self, game_name, tag):
+        self._check()
+        for puuid, (name, tagline) in self.accounts.items():
+            if (name.replace(" ", "").lower(), tagline.lower()) == (game_name.replace(" ", "").lower(), tag.lower()):
+                return {"puuid": puuid, "gameName": name, "tagLine": tagline}
+        raise riot_error(404)
+
+    def account_by_puuid(self, puuid):
+        self._check()
+        if puuid in self.old_key_puuids:
+            raise riot_error(400)
+        if puuid not in self.accounts:
+            raise riot_error(404)
+        name, tagline = self.accounts[puuid]
+        return {"puuid": puuid, "gameName": name, "tagLine": tagline}
+
+    def summoner_by_puuid(self, puuid):
+        self._check()
+        return {"summonerLevel": 30, "profileIconId": 1}
 
 
 def make_participant_data(i, puuid, champion="Aatrox", win=True, team=100, items=None):
@@ -320,7 +360,11 @@ class ViewTests(StaticDataMixin, TestCase):
         self.create_static_data()
         self.main = Summoner.objects.create(puuid="main", game_name="Main Guy", tag_line="NA1",
                                             normalized_game_name="mainguy", normalized_tag_line="na1",
-                                            last_refreshed=timezone.now())
+                                            last_refreshed=timezone.now(), full_import_done=True,
+                                            name_checked_at=timezone.now())
+        self.riot = FakeRiot()
+        self.riot.accounts["main"] = ("Main Guy", "NA1")
+        self._patch("match_history.util.identity.SummonerManager").return_value = self.riot
         # Never run real imports from view tests.
         self.update_delay = self._patch("match_history.tasks.update_matches.delay")
         self.update_delay.return_value.id = "update-task"
@@ -364,71 +408,6 @@ class ViewTests(StaticDataMixin, TestCase):
         rows = _build_match_rows(self.main, _get_match_queryset(Summoner.objects.get(puuid="other0")))
         self.assertEqual(rows, [])
 
-    @patch("match_history.views.SummonerManager")
-    def test_unknown_summoner_is_cached_as_not_found(self, mock_manager):
-        mock_manager.return_value.create_summoner.side_effect = ApiError("404", response=MagicMock(status_code=404))
-        url = reverse("match_history:details", args=["nobody", "na1"])
-        self.assertEqual(self.client.get(url).status_code, 404)
-        self.assertEqual(self.client.get(url).status_code, 404)
-        self.assertEqual(mock_manager.return_value.create_summoner.call_count, 1)
-
-    @patch("match_history.views.SummonerManager")
-    def test_expired_api_key_shows_riot_unavailable_page(self, mock_manager):
-        mock_manager.return_value.create_summoner.side_effect = ApiError("401", response=MagicMock(status_code=401))
-        url = reverse("match_history:details", args=["somebody", "na1"])
-        response = self.client.get(url)
-        self.assertEqual(response.status_code, 503)
-        self.assertContains(response, "try again in a few minutes", status_code=503)
-        # Not remembered as "not found": once the outage window passes, the lookup is retried.
-        self.assertIsNone(cache.get("summoner-miss-somebody-na1"))
-        cache.delete("riot-api-down")
-        self.client.get(url)
-        self.assertEqual(mock_manager.return_value.create_summoner.call_count, 2)
-
-    @patch("match_history.views.SummonerManager")
-    def test_riot_outage_stops_further_api_calls_briefly(self, mock_manager):
-        mock_manager.return_value.create_summoner.side_effect = ApiError("403", response=MagicMock(status_code=403))
-        self.client.get(reverse("match_history:details", args=["one", "na1"]))
-        self.client.get(reverse("match_history:details", args=["two", "na1"]))
-        self.assertEqual(mock_manager.return_value.create_summoner.call_count, 1)
-
-    @patch("match_history.views.SummonerManager")
-    def test_search_with_expired_key_shows_riot_unavailable_page(self, mock_manager):
-        mock_manager.return_value.create_summoner.side_effect = ApiError("401", response=MagicMock(status_code=401))
-        response = self.client.post(reverse("match_history:summoner"), {"full_name": "lowkeysavagé#NA1"})
-        self.assertEqual(response.status_code, 503)
-
-    @patch("match_history.views.SummonerManager")
-    def test_new_lookups_are_rate_limited_per_ip(self, mock_manager):
-        mock_manager.return_value.create_summoner.side_effect = ApiError("404", response=MagicMock(status_code=404))
-        codes = [self.client.get(reverse("match_history:details", args=[f"name{i}", "na1"])).status_code
-                 for i in range(12)]
-        self.assertEqual(codes[:10], [404] * 10)
-        self.assertEqual(codes[10:], [429, 429])
-        # Players already in the database are still served.
-        self.assertNotEqual(self.client.get(reverse("match_history:details", args=["mainguy", "na1"])).status_code, 429)
-
-    def test_invalid_riot_ids_never_reach_riot(self):
-        with patch("match_history.views.SummonerManager") as mock_manager:
-            for full_name in ["no tag here", "a#b#c", "#NA1", "name#", "x" * 40 + "#NA1", "name#NA1!!"]:
-                response = self.client.post(reverse("match_history:summoner"), {"full_name": full_name})
-                self.assertEqual(response.status_code, 400, full_name)
-            self.assertEqual(self.client.get(reverse("match_history:details", args=["x" * 40, "na1"])).status_code, 404)
-            mock_manager.assert_not_called()
-
-    @patch("match_history.views.SummonerManager")
-    def test_new_summoner_starts_import(self, mock_manager):
-        new = Summoner.objects.create(puuid="new", game_name="New", tag_line="NA1", normalized_game_name="new",
-                                      normalized_tag_line="na1", being_parsed=True)
-        Summoner.objects.filter(pk=new.pk).update(normalized_game_name="")  # not findable by name yet
-        mock_manager.return_value.create_summoner.return_value = new
-        response = self.client.get(reverse("match_history:details", args=["new", "na1"]))
-        self.assertEqual(response.status_code, 200)
-        self.process_delay.assert_called_once_with("new")
-        saved = Summoner.objects.get(puuid="new")
-        self.assertEqual(saved.task_id, "task-1")
-        self.assertIsNotNone(saved.parse_started_at)
-
     def test_viewing_a_stale_profile_refreshes_it_automatically(self):
         Summoner.objects.filter(pk="main").update(last_refreshed=timezone.now() - timedelta(hours=2))
         self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
@@ -454,6 +433,69 @@ class ViewTests(StaticDataMixin, TestCase):
         self.assertEqual(self.client.post(url, {"summoner_id": "main"}).status_code, 429)
         self.assertEqual(self.client.post(url, {"summoner_id": "ghost"}).status_code, 404)
 
+    def test_unknown_summoner_is_cached_as_not_found(self):
+        url = reverse("match_history:details", args=["nobody", "na1"])
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.riot.calls, 1)
+
+    def test_expired_api_key_shows_riot_unavailable_page(self):
+        self.riot.error = riot_error(401)
+        response = self.client.get(reverse("match_history:details", args=["somebody", "na1"]))
+        self.assertEqual(response.status_code, 503)
+        self.assertContains(response, "try again in a few minutes", status_code=503)
+        self.assertIsNone(cache.get("summoner-miss-somebody-na1"))  # not remembered as "not found"
+        # ...and Riot isn't asked again for a minute.
+        self.client.get(reverse("match_history:details", args=["other", "na1"]))
+        self.assertEqual(self.riot.calls, 1)
+
+    def test_search_with_expired_key_shows_riot_unavailable_page(self):
+        self.riot.error = riot_error(401)
+        response = self.client.post(reverse("match_history:summoner"), {"full_name": "lowkeysavagé#NA1"})
+        self.assertEqual(response.status_code, 503)
+
+    def test_known_player_is_still_shown_when_riot_is_down(self):
+        Summoner.objects.filter(pk="main").update(name_checked_at=None)  # would normally be re-checked
+        self.riot.error = riot_error(503)
+        response = self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
+        self.assertEqual(response.status_code, 200)
+
+    def test_new_lookups_are_rate_limited_per_ip(self):
+        codes = [self.client.get(reverse("match_history:details", args=[f"name{i}", "na1"])).status_code
+                 for i in range(12)]
+        self.assertEqual(codes[:10], [404] * 10)
+        self.assertEqual(codes[10:], [429, 429])
+        # Players already confirmed in the database are still served.
+        self.assertEqual(self.client.get(reverse("match_history:details", args=["mainguy", "na1"])).status_code, 200)
+
+    def test_invalid_riot_ids_never_reach_riot(self):
+        for full_name in ["no tag here", "a#b#c", "#NA1", "name#", "x" * 40 + "#NA1", "name#NA1!!"]:
+            response = self.client.post(reverse("match_history:summoner"), {"full_name": full_name})
+            self.assertEqual(response.status_code, 400, full_name)
+        self.assertEqual(self.client.get(reverse("match_history:details", args=["x" * 40, "na1"])).status_code, 404)
+        self.assertEqual(self.riot.calls, 0)
+
+    def test_new_summoner_starts_import(self):
+        self.riot.accounts["new"] = ("New Player", "NA1")
+        response = self.client.get(reverse("match_history:details", args=["newplayer", "na1"]))
+        self.assertEqual(response.status_code, 200)
+        self.process_delay.assert_called_once_with("new")
+        saved = Summoner.objects.get(puuid="new")
+        self.assertEqual((saved.game_name, saved.task_id), ("New Player", "task-1"))
+        self.assertTrue(saved.being_parsed)
+
+    def test_teammate_with_partial_history_gets_a_full_import(self):
+        Summoner.objects.create(puuid="mate", game_name="Mate", tag_line="NA1", normalized_game_name="mate",
+                                normalized_tag_line="na1")
+        self.riot.accounts["mate"] = ("Mate", "NA1")
+        self.client.get(reverse("match_history:details", args=["mate", "na1"]))
+        self.process_delay.assert_called_once_with("mate")
+
+    def test_search_redirects_to_current_name(self):
+        response = self.client.post(reverse("match_history:summoner"), {"full_name": "Main Guy#NA1"})
+        self.assertRedirects(response, reverse("match_history:details", args=["mainguy", "na1"]),
+                             fetch_redirect_response=False)
+
     def test_champions_page_uses_latest_patch(self):
         ChampionStatsPatch.objects.create(champion=self.aatrox, patch="14.9", total_played=5)
         ChampionStatsPatch.objects.create(champion=self.aatrox, patch="14.17", total_played=7)
@@ -461,3 +503,138 @@ class ViewTests(StaticDataMixin, TestCase):
         self.assertEqual(response.context["patch"], "14.17")
         self.assertEqual(response.context["champion_query"][0][1][1], 7)
 
+
+
+class IdentityTests(StaticDataMixin, TestCase):
+    """Renames and API-key changes (see util/identity.py)."""
+
+    def setUp(self):
+        cache.clear()
+        self.create_static_data()
+        self.riot = FakeRiot()
+        patcher = patch("match_history.util.identity.SummonerManager", return_value=self.riot)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+        for target in ("match_history.tasks.process_matches.delay", "match_history.tasks.update_matches.delay"):
+            patcher = patch(target)
+            self.addCleanup(patcher.stop)
+            patcher.start().return_value.task_id = "t"
+
+    def _player(self, puuid, name, tag="NA1", **extra):
+        return Summoner.objects.create(puuid=puuid, game_name=name, tag_line=tag,
+                                       normalized_game_name=name.replace(" ", "").lower(),
+                                       normalized_tag_line=tag.lower(), full_import_done=True, **extra)
+
+    def _game(self, match_id, summoner, champion=None, win=True, kills=5):
+        match = Match.objects.create(match_id=match_id, game_start=datetime.now(dt_timezone.utc),
+                                     game_duration=1200, game_mode="ARAM", game_version="14.17.1", winner=100)
+        Participant.objects.create(match=match, summoner=summoner, champion=champion or self.aatrox, kills=kills,
+                                   deaths=1, assists=1, creep_score=10, team=100, win=win, game_name=summoner.game_name,
+                                   spell1=self.snowball, spell2=self.flash)
+        AccountStats.objects.update_or_create(summoner=summoner, year=2026, defaults={})
+        AccountStats.objects.filter(summoner=summoner, year=2026).update(
+            total_played=F("total_played") + 1, total_wins=F("total_wins") + int(win), total_kills=F("total_kills") + kills)
+        return match
+
+    def test_old_name_redirects_to_new_name(self):
+        self._player("p1", "Old Name")
+        self.riot.accounts["p1"] = ("New Name", "NA1")
+        response = self.client.get(reverse("match_history:details", args=["oldname", "na1"]))
+        self.assertRedirects(response, reverse("match_history:details", args=["newname", "na1"]),
+                             fetch_redirect_response=False)
+        self.assertEqual(Summoner.objects.get(pk="p1").game_name, "New Name")
+
+    def test_name_taken_over_by_another_player_shows_the_new_owner(self):
+        self._player("p1", "Cool Name", name_checked_at=timezone.now() - timedelta(days=3))
+        self.riot.accounts["p1"] = ("Renamed", "NA1")
+        self.riot.accounts["p2"] = ("Cool Name", "NA1")
+        response = self.client.get(reverse("match_history:details", args=["coolname", "na1"]))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["summoner"].pk, "p2")
+        # The previous owner can't be found by that name any more, and their rows are untouched.
+        self.assertEqual(Summoner.objects.get(pk="p1").normalized_game_name, "renamed")
+        self.assertEqual(list(Summoner.objects.filter(normalized_game_name="coolname").values_list("pk", flat=True)),
+                         ["p2"])
+
+    def test_api_key_change_merges_old_row_into_new_puuid(self):
+        old = self._player("old-key-puuid", "Main Guy", last_viewed=timezone.now())
+        self._game("NA1_1", old, win=True, kills=7)
+        self._game("NA1_2", old, win=False, kills=3)
+        self.riot.old_key_puuids.add("old-key-puuid")
+        self.riot.accounts["new-key-puuid"] = ("Main Guy", "NA1")
+
+        response = self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(Summoner.objects.filter(pk="old-key-puuid").exists())
+        new = Summoner.objects.get(pk="new-key-puuid")
+        self.assertTrue(new.full_import_done)
+        self.assertEqual(Participant.objects.filter(summoner=new).count(), 2)
+        stats = AccountStats.objects.get(summoner=new, year=2026)
+        self.assertEqual((stats.total_played, stats.total_wins, stats.total_kills), (2, 1, 10))
+
+    def test_same_name_different_live_player_is_not_merged(self):
+        self._player("p1", "Shared")
+        self.riot.accounts["p1"] = ("Moved On", "NA1")   # readable puuid, just renamed
+        self.riot.accounts["p2"] = ("Shared", "NA1")
+        from match_history.util.identity import resolve_riot_id
+        self.assertEqual(resolve_riot_id("shared", "na1", self.riot).pk, "p2")
+        self.assertTrue(Summoner.objects.filter(pk="p1").exists())
+
+    def test_import_with_old_key_puuid_migrates_and_continues(self):
+        old = self._player("old-key-puuid", "Main Guy", being_parsed=True)
+        self.riot.accounts["new-key-puuid"] = ("Main Guy", "NA1")
+        calls = []
+
+        class FakeMatchManager:
+            def __init__(self, platform, region, summoner):
+                self.summoner = summoner
+
+            def process_matches(self, progress_recorder=None):
+                calls.append(self.summoner.pk)
+                if self.summoner.pk == "old-key-puuid":
+                    raise PuuidInvalid(self.summoner.pk)
+
+        with patch("match_history.tasks.MatchManager", FakeMatchManager), \
+                patch("match_history.util.populate_data.SummonerManager", return_value=self.riot), \
+                patch("match_history.util.identity.SummonerManager", return_value=self.riot):
+            process_matches.apply(args=[old.pk]).get()
+        self.assertEqual(calls, ["old-key-puuid", "new-key-puuid"])
+        self.assertFalse(Summoner.objects.filter(pk="old-key-puuid").exists())
+        self.assertFalse(Summoner.objects.get(pk="new-key-puuid").being_parsed)
+
+    def test_refresh_names_job_updates_renamed_and_migrates_old_key_players(self):
+        now = timezone.now()
+        self._player("renamed", "Before", last_viewed=now)
+        self._player("old-key", "Stable", last_viewed=now)
+        self.riot.accounts["renamed"] = ("After", "NA1")
+        self.riot.old_key_puuids.add("old-key")
+        self.riot.accounts["new-key"] = ("Stable", "NA1")
+        with patch("match_history.tasks.SummonerManager", return_value=self.riot):
+            self.assertEqual(refresh_names(), 2)
+        self.assertEqual(Summoner.objects.get(pk="renamed").game_name, "After")
+        self.assertTrue(Summoner.objects.filter(pk="new-key").exists())
+        self.assertFalse(Summoner.objects.filter(pk="old-key").exists())
+
+
+class RateLimiterTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    @override_settings(RIOT_RATE_LIMITS=[(3, 1), (5, 120)])
+    def test_budget_is_shared_and_waits_for_the_next_window(self):
+        waits = []
+        clock = MagicMock()
+        # Three requests fit in second 1000; the 4th waits, then goes through in second 1001.
+        clock.time.side_effect = [1000.1, 1000.2, 1000.3, 1000.4, 1001.1]
+        with patch("match_history.util.riot.time", clock):
+            for _ in range(4):
+                acquire(sleep=waits.append)
+        self.assertEqual(len(waits), 1)
+        self.assertAlmostEqual(waits[0], 0.65, places=2)
+
+    @override_settings(RIOT_RATE_LIMITS=[(2, 120)])
+    def test_web_requests_do_not_wait(self):
+        acquire(block=False)
+        acquire(block=False)
+        with self.assertRaises(RiotBusy):
+            acquire(block=False)

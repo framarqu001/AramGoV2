@@ -6,7 +6,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="stylesheet" href="{% static 'match_history/css/base.css'%}">
     <meta name="csrf-token" content="{{ csrf_token }}">
-    <title>{% block title %}Doc{% endblock %}</title>
+    <title>{% block title %}AramGo{% endblock %} · AramGo</title>
+    <meta name="description" content="ARAM match history, stats and champion win rates.">
+    <meta name="theme-color" content="#10131a">
+    <link rel="icon" href="{% static 'match_history/icons/poro-fed.png' %}">
     <!-- Google tag (gtag.js) -->
     <script async src="https://www.googletagmanager.com/gtag/js?id=G-CXNDVZP1ZZ"></script>
     <script>
@@ -17,29 +20,31 @@
         gtag('config', 'G-CXNDVZP1ZZ');
     </script>
     {% block head %}{% endblock %}
-    <style>
-        @import url('https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400;1,700&display=swap');
-        @import url('https://fonts.googleapis.com/css2?family=Mulish:ital,wght@0,200..1000;1,200..1000&display=swap');
-    </style>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400;1,700&family=Mulish:wght@200..1000&display=swap">
     {% block extra_styles %} {% endblock %}
+    <link rel="stylesheet" href="{% static 'match_history/css/polish.css' %}">
 </head>
 
 <body>
     <div class="wrapper">
-        <div class="header">
+        {% with url_name=request.resolver_match.url_name %}
+        <header class="header">
             <ul class="nav-list left">
-                <li class ="nav-link home"><a href = "{% url 'match_history:home'%}">Home</a></li>
+                <li class="nav-link home{% if url_name == 'home' %} active{% endif %}"><a href="{% url 'match_history:home' %}">ARAM<span class="brand-go">GO</span></a></li>
             </ul>
-            <form class="header-form" action="{% url 'match_history:summoner' %}" method="post">
+            <form class="header-form" action="{% url 'match_history:summoner' %}" method="post" role="search">
                 {% csrf_token %}
-                <input id = "nav-search" type="search" id="game_name" name="full_name" required placeholder ="Game Name + #Tag">
+                <input id="nav-search" type="search" name="full_name" required maxlength="45" autocomplete="off"
+                       placeholder="Search Name#Tag" aria-label="Search a Riot ID, like Name#NA1">
             </form>
             <ul class="nav-list right">
-                {% comment %} <li class ="nav-link"><a href="{% url "match_history:about" %}">About</a></li> {% endcomment %}
-                <li class ="nav-link champions"><a href="{% url "match_history:champions" %}">Champions</a></li>
-                <li class ="nav-link about"><a href="{% url "match_history:about" %}">About</a></li>
+                <li class="nav-link champions{% if url_name == 'champions' %} active{% endif %}"><a href="{% url 'match_history:champions' %}">Champions</a></li>
+                <li class="nav-link about{% if url_name == 'about' %} active{% endif %}"><a href="{% url 'match_history:about' %}">About</a></li>
             </ul>
-        </div>
+        </header>
+        {% endwith %}
         <div class="content-wrapper">
             
             <div class="content">
@@ -47,11 +52,28 @@
                 {% endblock  %}
             </div>
         </div>
-        <div class="footer">
-            <div class="footer-text">AramGo is not endorsed by Riot Games and does not reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc</div>
-        </div>
+        <footer class="footer">
+            <div class="footer-text">AramGo is not endorsed by Riot Games and does not reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc.</div>
+        </footer>
     </div>
     
+    <script>
+        // Search boxes: accept "Name #Tag" with stray spaces, and show a hint instead of a server error when the tag is missing.
+        document.querySelectorAll('input[name="full_name"]').forEach(function (input) {
+            input.form.addEventListener('submit', function (event) {
+                var value = input.value.trim().replace(/\s*#\s*/, '#');
+                input.value = value;
+                if (!/^[^#]{2,32}#[A-Za-z0-9]{2,8}$/.test(value)) {
+                    event.preventDefault();
+                    input.setCustomValidity('Enter a Riot ID with its tag, like Name#NA1');
+                    input.reportValidity();
+                } else {
+                    input.form.classList.add('is-loading');
+                }
+            });
+            input.addEventListener('input', function () { input.setCustomValidity(''); });
+        });
+    </script>
     {% block extra_scripts %}
     {% endblock %}
 </body>

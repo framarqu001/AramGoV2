@@ -98,6 +98,11 @@ class Summoner(models.Model):
     last_viewed = models.DateTimeField(null=True, blank=True)
     last_refreshed = models.DateTimeField(null=True, blank=True)
     parse_started_at = models.DateTimeField(null=True, blank=True)
+    # True once their whole ARAM history was imported. Players first seen as someone's teammate only
+    # have the games they shared, so their stats are partial until a full import runs.
+    full_import_done = models.BooleanField(default=False)
+    # When game_name/tag_line were last confirmed with Riot. Riot IDs can change; the puuid is the identity.
+    name_checked_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         indexes = [
@@ -136,7 +141,6 @@ class Match(models.Model):
     game_mode = models.CharField(max_length=50)
     game_version = models.CharField(max_length=50)
     winner = models.IntegerField(choices=WINNER_CHOICES)
-    new_match = models.BooleanField(default=False)
 
     def get_patch(self):
         return '.'.join(self.game_version.split('.')[:2])
@@ -180,7 +184,6 @@ class Match(models.Model):
         ordering = ['-game_start']
         indexes = [
             models.Index(fields=['-game_start'], name='match_game_start_idx'),
-            models.Index(fields=['new_match'], name='match_new_match_idx'),
         ]
 
 
