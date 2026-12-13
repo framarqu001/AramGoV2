@@ -1,29 +1,29 @@
 
 import requests
-from django.core.cache import cache
 from django.core.management.base import BaseCommand
-from match_history.models import Champion, Item, ProfileIcon, SummonerSpell, Rune
 
-patch = cache.get("PATCH")
+from AramGoV2.util.current_patch import get_current_patch, refresh_patch
+from match_history.models import Champion, Item, ProfileIcon, SummonerSpell, Rune
 
 
 class Command(BaseCommand):
     help = 'Populates the database with data from Riot API'
 
     def handle(self, *args, **options):
-        patch = cache.get("PATCH")
-        self.stdout.write("Starting data population...")
+        # Always look the patch up fresh on deploy so new champions and items appear.
+        patch = refresh_patch() or get_current_patch()
+        self.stdout.write(f"Starting data population for patch {patch}...")
         self.populate(patch)
 
     def data(self, url):
-        response = requests.get(url)
-        response = response.json()
-        return response["data"]
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+        return response.json()["data"]
 
     def rune_data(self, url):
-        response = requests.get(url)
-        response = response.json()
-        return response
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+        return response.json()
 
     def populate(self, patch):
         item_url = f"https://ddragon.leagueoflegends.com/cdn/{patch}/data/en_US/item.json"

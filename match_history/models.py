@@ -1,10 +1,18 @@
 import pytz
 from django.db import models
-from django.utils import timezone
-from django.db import connection
+from django.db.models import F
 from django.urls import reverse
-from django import template
-from django.core.cache import cache
+from django.utils import timezone
+
+from AramGoV2.util.current_patch import get_current_patch
+
+
+def patch_sort_key(patch: str):
+    """Sort key for patch strings such as '14.9' and '14.17' (plain string sorting gets them wrong)."""
+    parts = []
+    for piece in patch.split('.'):
+        parts.append(int(piece) if piece.isdigit() else 0)
+    return tuple(parts)
 
 
 class Champion(models.Model):
@@ -15,7 +23,7 @@ class Champion(models.Model):
     splash_image_path = models.CharField(max_length=100)
 
     def get_url(self):
-        patch = cache.get("PATCH")
+        patch = get_current_patch()
         return f"https://ddragon.leagueoflegends.com/cdn/{patch}/img/champion/{self.image_path}"
 
     def get_splash_url(self):
@@ -31,7 +39,7 @@ class Item(models.Model):
     image_path = models.CharField(max_length=255)
 
     def get_url(self):
-        patch = cache.get("PATCH")
+        patch = get_current_patch()
         return f"https://ddragon.leagueoflegends.com/cdn/{patch}/img/item/{self.image_path}"
 
     def __str__(self):
@@ -43,9 +51,7 @@ class ProfileIcon(models.Model):
     image_path = models.CharField(max_length=100)
 
     def get_url(self):
-        patch = cache.get("PATCH")
-        print("here")
-        print(patch)
+        patch = get_current_patch()
         return f"https://ddragon.leagueoflegends.com/cdn/{patch}/img/profileicon/{self.image_path}"
 
     def __str__(self):
@@ -58,7 +64,7 @@ class SummonerSpell(models.Model):
     image_path = models.CharField(max_length=100)
 
     def get_url(self):
-        patch = cache.get("PATCH")
+        patch = get_current_patch()
         return f"https://ddragon.leagueoflegends.com/cdn/{patch}/img/spell/{self.image_path}"
 
     def __str__(self):
@@ -127,7 +133,7 @@ class Match(models.Model):
     def get_duration(self):
         minutes = self.game_duration // 60
         seconds = self.game_duration % 60
-        return f"{minutes}:{seconds}"
+        return f"{minutes}:{seconds:02d}"
 
     def get_minutes(self):
         return self.game_duration // 60
@@ -226,17 +232,17 @@ class SummonerChampionStats(models.Model):
         return f"stats for {self.summoner.game_name}:{self.champion.name} in {self.year}"
 
     def update_stats(self, participant: Participant, match: Match):
-        self.total_played += 1
-        self.duration_played += match.game_duration
-        self.total_creep_score += participant.creep_score
-        if participant.win:
-            self.total_wins += 1
-        else:
-            self.total_losses += 1
-        self.total_kills += participant.kills
-        self.total_deaths += participant.deaths
-        self.total_assists += participant.assists
-        self.save()
+        # F() expressions make the database do the addition, so concurrent workers can't lose updates.
+        SummonerChampionStats.objects.filter(pk=self.pk).update(
+            total_played=F('total_played') + 1,
+            duration_played=F('duration_played') + match.game_duration,
+            total_creep_score=F('total_creep_score') + participant.creep_score,
+            total_wins=F('total_wins') + int(participant.win),
+            total_losses=F('total_losses') + int(not participant.win),
+            total_kills=F('total_kills') + participant.kills,
+            total_deaths=F('total_deaths') + participant.deaths,
+            total_assists=F('total_assists') + participant.assists,
+        )
 
 
 class AccountStats(models.Model):
@@ -262,17 +268,17 @@ class AccountStats(models.Model):
         return  f"{int(round(hit_rate))}%"
 
     def update_stats(self, participant: Participant, snowballs):
-        self.total_played += 1
-        if participant.win:
-            self.total_wins += 1
-        else:
-            self.total_losses += 1
-        self.total_kills += participant.kills
-        self.total_deaths += participant.deaths
-        self.total_assists += participant.assists
-        self.snowballs_thrown += snowballs[1]
-        self.snowball_hits += snowballs[0]
-        self.save()
+        snowball_hits, snowballs_thrown = snowballs
+        AccountStats.objects.filter(pk=self.pk).update(
+            total_played=F('total_played') + 1,
+            total_wins=F('total_wins') + int(participant.win),
+            total_losses=F('total_losses') + int(not participant.win),
+            total_kills=F('total_kills') + participant.kills,
+            total_deaths=F('total_deaths') + participant.deaths,
+            total_assists=F('total_assists') + participant.assists,
+            snowballs_thrown=F('snowballs_thrown') + snowballs_thrown,
+            snowball_hits=F('snowball_hits') + snowball_hits,
+        )
 
 
 class ChampionStatsPatch(models.Model):
@@ -289,9 +295,8 @@ class ChampionStatsPatch(models.Model):
         return f"Stats {self.champion}:{self.patch}"
 
     def update_stats(self, participant: Participant):
-        self.total_played += 1
-        if participant.win:
-            self.total_wins += 1
-        else:
-            self.total_losses += 1
-        self.save()
+        ChampionStatsPatch.objects.filter(pk=self.pk).update(
+            total_played=F('total_played') + 1,
+            total_wins=F('total_wins') + int(participant.win),
+            total_losses=F('total_losses') + int(not participant.win),
+        )

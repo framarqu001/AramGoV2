@@ -1,130 +1,155 @@
-import os
+import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone as dt_timezone
 
-import django
-from datetime import datetime as dt
-import pytz
+from django.conf import settings
+from django.db import transaction
 from riotwatcher import LolWatcher, RiotWatcher, ApiError
 
-from AramGoV2 import settings
+from match_history.models import (
+    AccountStats, Champion, ChampionStatsPatch, Item, Match, Participant, ProfileIcon, Rune, Summoner,
+    SummonerChampionStats, SummonerSpell,
+)
 
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', "AramGoV2.settings")
-django.setup()
-from match_history.models import *
+logger = logging.getLogger(__name__)
 
-RIOT_API_KEY = settings.RIOT_API_KEY
-QUEUE = 450  # Aram
+QUEUE = 450  # ARAM
 COUNT = 100
-from django.db import transaction
+SNOWBALL_SPELL_ID = 32  # Mark / Dash
 
 
-class SummonerManager():
+def normalize(value: str) -> str:
+    return (value or "").replace(" ", "").lower()
+
+
+class SummonerManager:
     def __init__(self, platform=None, region=None):
-        self._lolWatcher = LolWatcher(RIOT_API_KEY)
-        self._riotWatcher = RiotWatcher(RIOT_API_KEY)
+        self._lolWatcher = LolWatcher(settings.RIOT_API_KEY)
+        self._riotWatcher = RiotWatcher(settings.RIOT_API_KEY)
         self._platform = platform
         self._region = region
-        self._base_url = f"https://{platform}.api.riotgames.com"
 
     def _get_puid(self, summoner_name, tag):
-        try:
-            account_info = self._riotWatcher.account.by_riot_id(self._platform, summoner_name, tag)
-            return account_info
-        except ApiError as err:
-            raise ApiError(f"Error fetching PUUID for {summoner_name}#{tag}: {err}")
+        return self._riotWatcher.account.by_riot_id(self._platform, summoner_name, tag)
 
     def _get_account_info(self, puid):
-        try:
-            account_info = self._lolWatcher.summoner.by_puuid(self._region, puid)
-            return account_info
-        except ApiError as err:
-            raise ApiError(f"Failed to fetch account info for PUUID {puid}: {err}")
+        return self._lolWatcher.summoner.by_puuid(self._region, puid)
 
     def create_summoner(self, summoner_name, tag):
-        try:
-            account_names = self._get_puid(summoner_name, tag)
-            account_info = self._get_account_info(account_names["puuid"])
-        except ApiError as err:
-            raise ApiError(f"Error during summoner creation for {summoner_name}#{tag}: {err}") from err
-        level = account_info["summonerLevel"]
-        icon_id = account_info["profileIconId"]
-        try:
-            icon = ProfileIcon.objects.get(profile_id=icon_id)
-        except ProfileIcon.DoesNotExist:
-            icon = None
-        summoner, created = Summoner.objects.update_or_create(
+        """Look the player up on Riot's servers and create (or refresh) their Summoner row.
+
+        Raises ApiError if the player can't be found.
+        """
+        account_names = self._get_puid(summoner_name, tag)
+        account_info = self._get_account_info(account_names["puuid"])
+        icon = ProfileIcon.objects.filter(profile_id=str(account_info["profileIconId"])).first()
+        summoner, _ = Summoner.objects.update_or_create(
             puuid=account_info["puuid"],
             defaults={
                 'game_name': account_names["gameName"],
-                'normalized_game_name': account_names["gameName"].replace(" ", "").lower(),
+                'normalized_game_name': normalize(account_names["gameName"]),
                 'tag_line': account_names["tagLine"],
-                'normalized_tag_line': account_names["tagLine"].replace(" ", "").lower(),
-                'summoner_level': level,
+                'normalized_tag_line': normalize(account_names["tagLine"]),
+                'summoner_level': account_info["summonerLevel"],
                 'profile_icon': icon,
-                'being_parsed': True
+                'being_parsed': True,
             }
         )
         return summoner
 
 
-
-def _convert_stamp(unix_timestamp):
-    unix_timestamp = unix_timestamp / 1000
-    utc_datetime = dt.utcfromtimestamp(unix_timestamp)
-    pst_timezone = pytz.timezone('America/Los_Angeles')
-    pst_datetime = utc_datetime.astimezone(pst_timezone)
-    return pst_datetime
+def _convert_stamp(unix_timestamp_ms):
+    """Convert a Riot millisecond timestamp to an aware UTC datetime."""
+    return datetime.fromtimestamp(unix_timestamp_ms / 1000, tz=dt_timezone.utc)
 
 
-
-class MatchManager():
+class MatchManager:
     def __init__(self, platform, region, summoner: Summoner):
-        self._watcher = LolWatcher(RIOT_API_KEY)
+        self._watcher = LolWatcher(settings.RIOT_API_KEY)
         self._platform = platform
         self._region = region
         self._summoner = summoner
         self._matches = []
         self._processed_matches = 0
+        self._lookups = None
+        self._icons = {}
 
+    # ------------------------------------------------------------------ static data lookups
+    def _load_lookups(self):
+        """Load champions, items, spells and runes once per task instead of querying per participant."""
+        if self._lookups is None:
+            self._lookups = {
+                "champions": {c.champion_id.lower(): c for c in Champion.objects.all()},
+                "items": {str(i.item_id): i for i in Item.objects.all()},
+                "spells": {s.spell_id: s for s in SummonerSpell.objects.all()},
+                "runes": {r.rune_id: r for r in Rune.objects.all()},
+            }
+        return self._lookups
+
+    def _icon(self, icon_id):
+        key = str(icon_id)
+        if key not in self._icons:
+            self._icons[key] = ProfileIcon.objects.filter(profile_id=key).first()
+        return self._icons[key]
+
+    # ------------------------------------------------------------------ Riot API
     def _get_all(self):
+        match_list = []
+        start = 0
         try:
-            match_list = []
-            start = 0
             while True:
-                new_matches = self._watcher.match.matchlist_by_puuid(self._region, self._summoner.puuid, queue=QUEUE,
-                                                                     count=COUNT, start=start)
+                new_matches = self._watcher.match.matchlist_by_puuid(
+                    self._region, self._summoner.puuid, queue=QUEUE, count=COUNT, start=start)
                 match_list += new_matches
                 if len(new_matches) != COUNT:
                     break
                 start += COUNT
-            return match_list
         except ApiError as err:
-            print(f"API Error: {err}")
+            logger.error("Could not fetch match list for %s: %s", self._summoner.puuid, err)
+            return None
+        return match_list
 
     def _get_20(self):
-        match_list = []
         try:
-            start = 0
-            new_matches = self._watcher.match.matchlist_by_puuid(self._region, self._summoner.puuid, queue=QUEUE,count=20, start=start)
-            match_list += new_matches
-
-            return match_list
+            return self._watcher.match.matchlist_by_puuid(
+                self._region, self._summoner.puuid, queue=QUEUE, count=20, start=0)
         except ApiError as err:
-            print(f"API Error: {err}")
+            logger.error("Could not fetch recent matches for %s: %s", self._summoner.puuid, err)
+            return None
 
     def _get_match_info(self, match_id):
         try:
-            match_details = self._watcher.match.by_id(self._region, match_id)
-            return match_details
+            return self._watcher.match.by_id(self._region, match_id)
         except ApiError as err:
-            print(f"Error fetching match info for match ID {match_id}: {err}")
+            logger.warning("Error fetching match %s: %s", match_id, err)
+            return None
 
+    def _fetch_matches_parallel(self, match_ids, max_workers=8):
+        """Fetch match details in parallel, then retry any that failed once, one at a time."""
+        results = {}
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(self._get_match_info, mid): mid for mid in match_ids}
+            for future in as_completed(futures):
+                match_id = futures[future]
+                try:
+                    data = future.result()
+                except Exception:
+                    logger.exception("Error fetching match %s", match_id)
+                    continue
+                if data:
+                    results[match_id] = data
+
+        for match_id in match_ids:
+            if match_id not in results:
+                data = self._get_match_info(match_id)
+                if data:
+                    results[match_id] = data
+        return results
+
+    # ------------------------------------------------------------------ saving
     def _create_match(self, match_id: str, match_info: dict, new=False):
-
-        blue = match_info["teams"][0]["win"]
-        winner = 100 if blue is True else 200
-
-        match, created = Match.objects.update_or_create(
+        winner = Match.BLUE_TEAM if match_info["teams"][0]["win"] is True else Match.RED_TEAM
+        return Match.objects.update_or_create(
             match_id=match_id,
             defaults={
                 "game_start": _convert_stamp(match_info["gameStartTimestamp"]),
@@ -132,109 +157,73 @@ class MatchManager():
                 "game_mode": match_info["gameMode"],
                 "game_version": match_info["gameVersion"],
                 "winner": winner,
-                "new_match": new
+                "new_match": new,
             }
         )
 
-        return match, created
-
     def create_summoner_match(self, info_dict, game_creation):
-        icon_id = info_dict["profileIcon"]
-        try:
-            icon = ProfileIcon.objects.get(profile_id=icon_id)
-        except ProfileIcon.DoesNotExist:
-
-            icon = None
-        summoner_exist = Summoner.objects.filter(puuid=info_dict["puuid"])
-        if summoner_exist and summoner_exist[0].last_updated and game_creation < summoner_exist[0].last_updated:
-            return summoner_exist[0]
-        summoner, created = Summoner.objects.update_or_create(
+        existing = Summoner.objects.filter(puuid=info_dict["puuid"]).first()
+        if existing and existing.last_updated and game_creation < existing.last_updated:
+            return existing
+        # being_parsed is deliberately left alone: it belongs to whichever import task owns that summoner.
+        summoner, _ = Summoner.objects.update_or_create(
             puuid=info_dict["puuid"],
             defaults={
                 'game_name': info_dict.get("riotIdGameName", ""),
-                'normalized_game_name': info_dict.get("riotIdGameName", "").replace(" ", "").lower(),
-                'summoner_name': info_dict["summonerName"],
+                'normalized_game_name': normalize(info_dict.get("riotIdGameName", "")),
+                'summoner_name': info_dict.get("summonerName", ""),
                 'tag_line': info_dict.get("riotIdTagline", ""),
-                'normalized_tag_line': info_dict.get("riotIdTagline", "").replace(" ", "").lower(),
-                'summoner_level': info_dict["summonerLevel"],
-                'profile_icon': icon,
+                'normalized_tag_line': normalize(info_dict.get("riotIdTagline", "")),
+                'summoner_level': info_dict.get("summonerLevel"),
+                'profile_icon': self._icon(info_dict.get("profileIcon")),
                 'last_updated': game_creation,
-                'being_parsed': False
             }
         )
         return summoner
 
-    def _add_items(self, participant, participant_data):
-        changed = False
-        for j in range(6):
-            item_id = participant_data[f"item{j}"]
-            if item_id != 0:
-                try:
-                    item = Item.objects.get(pk=item_id)
-                    setattr(participant, f"item{j}", item)
-                    changed = True
-                except Item.DoesNotExist:
-                    pass
-        if changed:
-            participant.save()
+    def _items_for(self, participant_data):
+        """Map Riot's item0..item5 onto the model's item1..item6 fields."""
+        items = self._load_lookups()["items"]
+        return {
+            f"item{slot + 1}": items.get(str(participant_data.get(f"item{slot}", 0)))
+            for slot in range(6)
+        }
 
     def _increment_models(self, participant, match, snowballs):
-        patch = match.get_patch()
         year = match.game_start.year
-        if participant.game_name.lower() == 'highkeysavage':
-            print(f"{participant.champion} on {match.game_start} year: {year} on site: {match.get_time_diff()}")
 
-        summoner_champ_stats, createad = SummonerChampionStats.objects.update_or_create(
-            summoner=participant.summoner,
-            champion=participant.champion,
-            year=year
-        )
+        summoner_champ_stats, _ = SummonerChampionStats.objects.get_or_create(
+            summoner=participant.summoner, champion=participant.champion, year=year)
         summoner_champ_stats.update_stats(participant, match)
 
-        account_stats, created = AccountStats.objects.update_or_create(
-            summoner=participant.summoner,
-            year=year
-        )
+        account_stats, _ = AccountStats.objects.get_or_create(summoner=participant.summoner, year=year)
         account_stats.update_stats(participant, snowballs)
 
-        champ_stats_patch, created = ChampionStatsPatch.objects.update_or_create(
-            champion=participant.champion,
-            patch=patch
-        )
+        champ_stats_patch, _ = ChampionStatsPatch.objects.get_or_create(
+            champion=participant.champion, patch=match.get_patch())
         champ_stats_patch.update_stats(participant)
 
     def _create_participants(self, match_info: dict, match: Match):
-        participants_puid = match_info["metadata"]["participants"]
-
-        for i in range(len(participants_puid)):
-            participant_data = match_info["info"]["participants"][i]
-            summoner: Summoner = self.create_summoner_match(participant_data, match.game_start)
-            try:
-                champion: Champion = Champion.objects.get(champion_id__iexact=participant_data["championName"])
-            except Champion.DoesNotExist:
-                print(f"Champion {participant_data['championName']} not in DB, skipping participant")
+        lookups = self._load_lookups()
+        for participant_data in match_info["info"]["participants"]:
+            champion = lookups["champions"].get(participant_data["championName"].lower())
+            if champion is None:
+                logger.warning("Champion %s not in DB, skipping participant (run populate_assets)",
+                               participant_data["championName"])
                 continue
-            team_id = participant_data["teamId"]
-            win = True if participant_data["win"] is True else False
-            try:
-                spell1 = SummonerSpell.objects.get(spell_id=participant_data["summoner1Id"])
-            except SummonerSpell.DoesNotExist:
-                spell1 = None
-            try:
-                spell2 = SummonerSpell.objects.get(spell_id=participant_data["summoner2Id"])
-            except SummonerSpell.DoesNotExist:
-                spell2 = None
-            try:
-                rune1 = Rune.objects.get(
-                    rune_id=participant_data["perks"]["styles"][0]["selections"][0]["perk"])
-            except Rune.DoesNotExist:
-                rune1 = None
-            try:
-                rune2 = Rune.objects.get(rune_id=participant_data["perks"]["styles"][1]["style"])
-            except Rune.DoesNotExist:
-                rune2 = None
+            summoner = self.create_summoner_match(participant_data, match.game_start)
 
-            participant, created = Participant.objects.update_or_create(
+            perks = participant_data.get("perks", {}).get("styles", [])
+            rune1 = rune2 = None
+            if len(perks) > 0 and perks[0].get("selections"):
+                rune1 = lookups["runes"].get(perks[0]["selections"][0]["perk"])
+            if len(perks) > 1:
+                rune2 = lookups["runes"].get(perks[1]["style"])
+
+            spell1 = lookups["spells"].get(participant_data["summoner1Id"])
+            spell2 = lookups["spells"].get(participant_data["summoner2Id"])
+
+            participant, _ = Participant.objects.update_or_create(
                 match=match,
                 summoner=summoner,
                 champion=champion,
@@ -243,129 +232,95 @@ class MatchManager():
                     "deaths": participant_data["deaths"],
                     "assists": participant_data["assists"],
                     "creep_score": participant_data["totalMinionsKilled"],
-                    "team": team_id,
-                    "win": win,
-                    "game_name": participant_data.get("riotIdGameName", participant_data["summonerName"]),
+                    "team": participant_data["teamId"],
+                    "win": participant_data["win"] is True,
+                    "game_name": participant_data.get("riotIdGameName") or participant_data.get("summonerName", ""),
                     "spell1": spell1,
                     "spell2": spell2,
                     "rune1": rune1,
                     "rune2": rune2,
+                    **self._items_for(participant_data),
                 }
             )
-            total_snowballs = 0
-            if participant.spell1 and participant.spell1.spell_id == 32:
-                total_snowballs = participant_data["summoner1Casts"]
-            elif participant.spell2 and participant.spell2.spell_id == 32:
-                total_snowballs = participant_data["summoner2Casts"]
-            challenges = participant_data.get("challenges", {})
-            snowball_hits = challenges.get('snowballsHit', 0)
-            snowballs = (snowball_hits, total_snowballs)
 
-            self._add_items(participant, participant_data)
+            snowballs_thrown = 0
+            if participant_data["summoner1Id"] == SNOWBALL_SPELL_ID:
+                snowballs_thrown = participant_data.get("summoner1Casts", 0)
+            elif participant_data["summoner2Id"] == SNOWBALL_SPELL_ID:
+                snowballs_thrown = participant_data.get("summoner2Casts", 0)
+            snowball_hits = participant_data.get("challenges", {}).get('snowballsHit', 0)
 
-            self._increment_models(participant, match, snowballs)
+            self._increment_models(participant, match, (snowball_hits, snowballs_thrown))
 
-    def _fetch_matches_parallel(self, match_ids, max_workers=8):
-        """Fetch match details from Riot API in parallel."""
-        results = {}
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(self._get_match_info, mid): mid for mid in match_ids}
-            for future in as_completed(futures):
-                match_id = futures[future]
-                try:
-                    data = future.result()
-                    if data:
-                        results[match_id] = data
-                except Exception as e:
-                    print(f"Error fetching {match_id}: {e}")
-        return results
+    def _save_match(self, match_id, match_info, new=False):
+        """Save one match and its stats. Returns True if it was new.
 
+        Stats are only counted when this call created the match, so two tasks that race on the
+        same match can't count it twice.
+        """
+        with transaction.atomic():
+            match, created = self._create_match(match_id, match_info["info"], new=new)
+            if created:
+                self._create_participants(match_info, match)
+        return created
+
+    def _set_progress(self, **fields):
+        # update() instead of save() so we never overwrite name/icon changes written meanwhile.
+        Summoner.objects.filter(pk=self._summoner.pk).update(**fields)
+        for name, value in fields.items():
+            setattr(self._summoner, name, value)
+
+    # ------------------------------------------------------------------ entry points
     def process_matches(self, progress_recorder=None):
         self._matches = self._get_all()
         if not self._matches:
             return
 
-        with transaction.atomic():
-            total_matches = len(self._matches)
-            self._summoner.being_parsed = True
-            self._summoner.total_matches = total_matches
-            self._summoner.save()
-
-        # Filter out matches already in DB
+        total_matches = len(self._matches)
         existing = set(Match.objects.filter(match_id__in=self._matches).values_list('match_id', flat=True))
         new_match_ids = [m for m in self._matches if m not in existing]
+        parsed = len(existing)
+        self._set_progress(being_parsed=True, total_matches=total_matches, parsed_matches=parsed)
 
-        # Fetch new matches in parallel batches
         batch_size = 20
         for batch_start in range(0, len(new_match_ids), batch_size):
             batch = new_match_ids[batch_start:batch_start + batch_size]
             match_data = self._fetch_matches_parallel(batch)
 
             for match_id in batch:
-                if match_id not in match_data:
-                    self._processed_matches += 1
-                    self._summoner.parsed_matches += 1
-                    continue
-                match_info = match_data[match_id]
-                with transaction.atomic():
-                    match_model, created = self._create_match(match_id, match_info["info"])
-                    self._create_participants(match_info, match_model)
-
+                if match_id in match_data:
+                    try:
+                        self._save_match(match_id, match_data[match_id])
+                    except Exception:
+                        logger.exception("Could not save match %s", match_id)
+                else:
+                    logger.warning("Giving up on match %s after retry", match_id)
+                parsed += 1
                 self._processed_matches += 1
-                self._summoner.parsed_matches += 1
-
                 if progress_recorder:
-                    progress_recorder.set_progress(
-                        self._summoner.parsed_matches,
-                        self._summoner.total_matches,
-                        description="matches processed")
-                    self._summoner.save()
+                    progress_recorder.set_progress(parsed, total_matches, description="matches processed")
 
-        # Count already-existing matches toward progress
-        already_processed = len(existing)
-        self._summoner.parsed_matches += already_processed
-        if progress_recorder and already_processed:
-            progress_recorder.set_progress(
-                self._summoner.total_matches,
-                self._summoner.total_matches,
-                description="matches processed")
+            self._set_progress(parsed_matches=parsed)
 
-        with transaction.atomic():
-            self._summoner.being_parsed = False
-            self._summoner.save()
+        if progress_recorder:
+            progress_recorder.set_progress(total_matches, total_matches, description="matches processed")
+        self._set_progress(being_parsed=False, parsed_matches=parsed)
 
     def last_20(self, progress_recorder=None):
         self._matches = self._get_20()
         if not self._matches:
             return
-        total_matches = len(self._matches)
 
-        # Filter out existing
         existing = set(Match.objects.filter(match_id__in=self._matches).values_list('match_id', flat=True))
         new_match_ids = [m for m in self._matches if m not in existing]
-
-        # Fetch all new matches in parallel
+        total = len(new_match_ids)
         match_data = self._fetch_matches_parallel(new_match_ids)
 
-        for i, match_id in enumerate(new_match_ids):
-            if match_id not in match_data:
-                continue
-            match_info = match_data[match_id]
-            with transaction.atomic():
-                match_model, created = self._create_match(match_id, match_info["info"], new=True)
-                self._create_participants(match_info, match_model)
+        for i, match_id in enumerate(new_match_ids, start=1):
+            if match_id in match_data:
+                try:
+                    self._save_match(match_id, match_data[match_id], new=True)
+                except Exception:
+                    logger.exception("Could not save match %s", match_id)
             if progress_recorder:
-                progress_recorder.set_progress(i, total_matches, description="matches processed")
-
-
-
-
-if __name__ == "__main__":
-    summonerBuilder = SummonerManager("americas", "na1")
-    summonertest = summonerBuilder.create_summoner("kittykatmarco", 'na1')
-    matchBuilder = MatchManager("americas", "na1", summonertest)
-    matchBuilder.process_matches()
-    summoners = Summoner.objects.all()
-    for i in range(35):
-        matchMaker = MatchManager("americas", "na1", summoners[i])
-        matchMaker.process_matches()
+                progress_recorder.set_progress(i, total, description="matches processed")
