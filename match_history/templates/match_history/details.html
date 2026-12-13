@@ -18,18 +18,22 @@
 
     <div class="summoner-card">
         <div class="profile-icon-container">
-            <img class="main-icon" src="{{summoner.profile_icon.get_url}}" alt="" >
+            <img class="main-icon" src="{{summoner.profile_icon.get_url}}" alt="Profile icon">
+            {% if summoner.summoner_level %}<span class="summoner-level">{{ summoner.summoner_level }}</span>{% endif %}
         </div>
         <div class="summoner-name">
             <p class="large-text">{{summoner.game_name}} <span id="tag">#{{summoner.tag_line}}</span></p>
             {% if not summoner.being_parsed %}
-            <button id = "update">Update</button>
+            <button id="update" type="button">Update</button>
+            {% if summoner.last_refreshed %}<p class="refreshed-at sub-text">Updated {{ summoner.last_refreshed|timesince }} ago</p>{% endif %}
             {% endif %}
         </div>
     </div>
 </div>
 {% if summoner.being_parsed %}
-    <div class="loading-wrapper" style="">
+    <div class="loading-wrapper">
+        <p class="loading-title">Importing every ARAM game for {{ summoner.game_name }}…</p>
+        <p class="sub-text">First visits take a minute or two. This page updates on its own.</p>
         <div class='progress-wrapper'>
             <div id='progress-bar' class='progress-bar' style="background-color: #68a9ef; border-radius: 12px; width: 0%;">&nbsp; </div>
         </div>
@@ -44,7 +48,7 @@
                 <img class="icon" src="{%static 'match_history/icons/account.svg'%}" alt="">
                 <div class="section-wrapper">
                     <div class="title">Account</div>
-                    <div class="sub-text">2024</div>
+                    <div class="sub-text">{{ account_stats.year|default:"" }}</div>
                 </div>
             </div>
             <div class="account-card">
@@ -57,7 +61,7 @@
                 <img class="icon" src="{%static 'match_history/icons/snowflake.svg'%}" alt="">
                 <div class="section-wrapper">
                     <div class="title">Snowballs</div>
-                    <div class="sub-text">2024</div>
+                    <div class="sub-text">{{ account_stats.year|default:"" }}</div>
                 </div>
             </div>
             <div class="snowball-content">
@@ -71,7 +75,7 @@
 
                 <div class="section-wrapper">
                     <div class="title">Champions</div>
-                    <div class="sub-text">2024</div>
+                    <div class="sub-text">{{ account_stats.year|default:"" }}</div>
                 </div>
             </div>
             <div class="champ-list">
@@ -195,36 +199,7 @@
 </script>
 <script>
     $(document).ready(function() {
-        function updateSections() {
-            $.ajax({
-                url: window.location.href,
-                method: 'GET',
-                data: {
-                    'section': 'update'
-                },
-                success: function(response) {
-                    {#console.log(response.recent_list);#}
-                    {#$('.account-card').html(response.account_summary);#}
-                    {#$('.snowball-content').html(response.snowballs)#}
-                    {#$('.champ-list').html(response.champion_list);#}
-                    {#$('.recent-list').html(response.recent_list);#}
-                    {#$('#match-list').prepend(response.match_list);#}
-                    window.location.reload();
-                    $('#update').text('Update');
-                    setTimeout(function() {
-                        $('#update').prop('disabled', false).text('Update');
-                    }, 600000);
-                },
-                
-                error: function() {
-                    console.error("Error updating sections.");
-                    $('#update').prop('disabled', false).text('Update (Failed)');
-                }
-            });
-        }
-
         document.getElementById('update').addEventListener('click', function() {
-            console.log("hey you clicked me");
             $('#update').prop('disabled', true).text('Updating...');
             let summonerId = '{{ summoner.puuid }}';
             $.ajax({
@@ -260,8 +235,7 @@
                         if (response.state === 'SUCCESS') {
                             console.log("success");
                             clearInterval(interval);
-                            updateSections();
-                            startCooldown(600);  // assuming 30 seconds cooldown
+                            window.location.reload();  // new games are in the database now
                         } else if (response.state === 'FAILURE') {
                             clearInterval(interval);
                             console.error("Task failed.");

@@ -92,6 +92,23 @@ services:
       redis:
         condition: service_started
 
+  # Nightly pg_dump into the db-backups volume, 14 days kept. Restore steps: docker/backup/backup.sh
+  db-backup:
+    image: postgres:16
+    restart: always
+    entrypoint: ["/bin/sh", "/backup.sh"]
+    environment:
+      - POSTGRES_DB=${DB_NAME}
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - BACKUP_KEEP_DAYS=${BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ./docker/backup/backup.sh:/backup.sh:ro
+      - db-backups:/backups
+    depends_on:
+      pgdb:
+        condition: service_healthy
+
   proxy:
     build: ./docker/proxy
     restart: always
@@ -127,3 +144,4 @@ volumes:
   certbot-web:
   proxy-dhparams:
   certbot-certs:
+  db-backups:

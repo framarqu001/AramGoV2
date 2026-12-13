@@ -29,43 +29,39 @@ def normalize(value: str) -> str:
     return (value or "").replace(" ", "").lower()
 
 
+class PuuidInvalid(Exception):
+    """Riot can't decrypt this puuid with the current API key.
+
+    Riot encrypts puuids per API application, so switching keys (e.g. development -> production)
+    turns every stored puuid into this. The player has to be looked up again by Riot ID.
+    """
+
+
+def is_decrypt_error(err):
+    return isinstance(err, ApiError) and status_of(err) == 400
+
+
 class SummonerManager:
-    def __init__(self, platform=None, region=None, attempts=None):
+    """Riot account lookups. interactive=True (web requests) never waits: no retries, no queueing."""
+
+    def __init__(self, platform="americas", region="na1", interactive=False):
         self._lolWatcher = LolWatcher(settings.RIOT_API_KEY, timeout=REQUEST_TIMEOUT_SECONDS)
         self._riotWatcher = RiotWatcher(settings.RIOT_API_KEY, timeout=REQUEST_TIMEOUT_SECONDS)
         self._platform = platform
         self._region = region
-        # Web requests pass attempts=1 so a visitor never waits on retries; background work retries.
-        self._retry = {"attempts": attempts} if attempts else {}
+        self._retry = {"attempts": 1, "block": False} if interactive else {}
 
-    def _get_puid(self, summoner_name, tag):
-        return call_riot(self._riotWatcher.account.by_riot_id, self._platform, summoner_name, tag, **self._retry)
+    def account_by_riot_id(self, game_name, tag):
+        """{'puuid', 'gameName', 'tagLine'}. ApiError 404 if nobody has this Riot ID."""
+        return call_riot(self._riotWatcher.account.by_riot_id, self._platform, game_name, tag, **self._retry)
 
-    def _get_account_info(self, puid):
-        return call_riot(self._lolWatcher.summoner.by_puuid, self._region, puid, **self._retry)
+    def account_by_puuid(self, puuid):
+        """Current Riot ID for a puuid. ApiError 400 if the puuid belongs to another API key."""
+        return call_riot(self._riotWatcher.account.by_puuid, self._platform, puuid, **self._retry)
 
-    def create_summoner(self, summoner_name, tag):
-        """Look the player up on Riot's servers and create (or refresh) their Summoner row, marked for import.
-
-        Raises ApiError if the player can't be found, RiotAuthError if the API key is bad.
-        """
-        account_names = self._get_puid(summoner_name, tag)
-        account_info = self._get_account_info(account_names["puuid"])
-        icon = ProfileIcon.objects.filter(profile_id=str(account_info["profileIconId"])).first()
-        summoner, _ = Summoner.objects.update_or_create(
-            puuid=account_info["puuid"],
-            defaults={
-                'game_name': account_names["gameName"],
-                'normalized_game_name': normalize(account_names["gameName"]),
-                'tag_line': account_names["tagLine"],
-                'normalized_tag_line': normalize(account_names["tagLine"]),
-                'summoner_level': account_info["summonerLevel"],
-                'profile_icon': icon,
-                'being_parsed': True,
-                'parse_started_at': timezone.now(),
-            }
-        )
-        return summoner
+    def summoner_by_puuid(self, puuid):
+        """Level and profile icon."""
+        return call_riot(self._lolWatcher.summoner.by_puuid, self._region, puuid, **self._retry)
 
 
 def _convert_stamp(unix_timestamp_ms):
@@ -144,13 +140,21 @@ class MatchManager:
         return self._icons
 
     # ------------------------------------------------------------------ Riot API
+    def _match_ids(self, count, start):
+        try:
+            return call_riot(self._watcher.match.matchlist_by_puuid, self._region, self._summoner.puuid,
+                             queue=QUEUE, count=count, start=start)
+        except ApiError as err:
+            if is_decrypt_error(err):
+                raise PuuidInvalid(self._summoner.puuid) from err
+            raise
+
     def _get_all(self):
         match_list = []
         start = 0
         try:
             while True:
-                new_matches = call_riot(self._watcher.match.matchlist_by_puuid, self._region, self._summoner.puuid,
-                                        queue=QUEUE, count=COUNT, start=start)
+                new_matches = self._match_ids(COUNT, start)
                 match_list += new_matches
                 if len(new_matches) != COUNT:
                     break
@@ -162,8 +166,7 @@ class MatchManager:
 
     def _get_20(self):
         try:
-            return call_riot(self._watcher.match.matchlist_by_puuid, self._region, self._summoner.puuid,
-                             queue=QUEUE, count=20, start=0)
+            return self._match_ids(20, 0)
         except ApiError as err:
             logger.error("Could not fetch recent matches for %s: %s", self._summoner.puuid, err)
             return None
@@ -196,7 +199,7 @@ class MatchManager:
         return results
 
     # ------------------------------------------------------------------ saving
-    def _create_match(self, match_id: str, match_info: dict, new=False):
+    def _create_match(self, match_id: str, match_info: dict):
         winner = Match.BLUE_TEAM if match_info["teams"][0]["win"] is True else Match.RED_TEAM
         return Match.objects.update_or_create(
             match_id=match_id,
@@ -206,7 +209,6 @@ class MatchManager:
                 "game_mode": match_info["gameMode"],
                 "game_version": match_info["gameVersion"],
                 "winner": winner,
-                "new_match": new,
             }
         )
 
@@ -324,23 +326,23 @@ class MatchManager:
         for participant, snowballs in rows:
             self._increment_models(participant, match, snowballs)
 
-    def _save_match(self, match_id, match_info, new=False):
+    def _save_match(self, match_id, match_info):
         """Save one match and its stats. Returns True if it was new.
 
         Stats are only counted when this call created the match, so two tasks that race on the
         same match (or a task redelivered after a crash) can't count it twice.
         """
         with transaction.atomic():
-            match, created = self._create_match(match_id, match_info["info"], new=new)
+            match, created = self._create_match(match_id, match_info["info"])
             if created:
                 self._create_participants(match_info, match)
         return created
 
-    def _save_all(self, match_ids, match_data, new, on_progress=None):
+    def _save_all(self, match_ids, match_data, on_progress=None):
         for match_id in match_ids:
             if match_id in match_data:
                 try:
-                    self._save_match(match_id, match_data[match_id], new=new)
+                    self._save_match(match_id, match_data[match_id])
                 except (SoftTimeLimitExceeded, RiotAuthError):
                     raise
                 except Exception:
@@ -362,7 +364,8 @@ class MatchManager:
         if self._matches is None:
             return
         if not self._matches:  # no ARAM games at all
-            self._set_progress(being_parsed=False, total_matches=0, parsed_matches=0, last_refreshed=timezone.now())
+            self._set_progress(being_parsed=False, total_matches=0, parsed_matches=0, last_refreshed=timezone.now(),
+                               full_import_done=True)
             return
 
         total_matches = len(self._matches)
@@ -381,17 +384,18 @@ class MatchManager:
         batch_size = 20
         for batch_start in range(0, len(new_match_ids), batch_size):
             batch = new_match_ids[batch_start:batch_start + batch_size]
-            self._save_all(batch, self._fetch_matches_parallel(batch), new=False, on_progress=tick)
+            self._save_all(batch, self._fetch_matches_parallel(batch), on_progress=tick)
             self._set_progress(parsed_matches=parsed)
 
         if progress_recorder:
             progress_recorder.set_progress(total_matches, total_matches, description="matches processed")
-        self._set_progress(being_parsed=False, parsed_matches=parsed, last_refreshed=timezone.now())
+        self._set_progress(being_parsed=False, parsed_matches=parsed, last_refreshed=timezone.now(),
+                           full_import_done=True)
 
     def last_20(self, progress_recorder=None):
         self._matches = self._get_20()
         if self._matches is None:
-            return
+            return []
 
         existing = set(Match.objects.filter(match_id__in=self._matches).values_list('match_id', flat=True))
         new_match_ids = [m for m in self._matches if m not in existing]
@@ -404,5 +408,6 @@ class MatchManager:
             if progress_recorder:
                 progress_recorder.set_progress(done, total, description="matches processed")
 
-        self._save_all(new_match_ids, self._fetch_matches_parallel(new_match_ids), new=True, on_progress=tick)
+        self._save_all(new_match_ids, self._fetch_matches_parallel(new_match_ids), on_progress=tick)
         self._set_progress(last_refreshed=timezone.now())
+        return new_match_ids

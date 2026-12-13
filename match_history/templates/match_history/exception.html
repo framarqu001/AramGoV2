@@ -13,8 +13,9 @@
     <div class="text-wrapper">
         <div class="error-type">{{type}}</div>
         <div class="error-text">{{error}}</div>
+        <a class="error-home" href="{% url 'match_history:home' %}">Back to search</a>
     </div>
-    <img class= "poro-img" src="{% static 'match_history/icons/sleeping-poro.gif'%}" alt="" srcset="">
+    <img class="poro-img" src="{% static 'match_history/icons/sleeping-poro.gif'%}" alt="">
 </div>
 
 {% endblock %}
