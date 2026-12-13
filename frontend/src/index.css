@@ -1,0 +1,77 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/space-grotesk";
+
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Space Grotesk Variable", "Inter Variable", ui-sans-serif, sans-serif;
+
+  --color-ink-950: #07090e;
+  --color-ink-900: #0b0e15;
+  --color-ink-850: #10141d;
+  --color-ink-800: #151a25;
+  --color-ink-700: #1e2533;
+  --color-ink-600: #2a3344;
+
+  --color-frost: #8be9ff;
+  --color-win: #4cc2ff;
+  --color-loss: #ff5d7a;
+
+  --animate-fade-up: fade-up 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  --animate-shimmer: shimmer 1.6s linear infinite;
+
+  @keyframes fade-up {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes shimmer {
+    from { background-position: -200% 0; }
+    to { background-position: 200% 0; }
+  }
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    background: var(--color-ink-950);
+  }
+  body {
+    @apply min-h-screen bg-ink-950 font-sans text-slate-200 antialiased;
+    background-image:
+      radial-gradient(1200px 600px at 15% -10%, rgb(76 194 255 / 0.08), transparent 60%),
+      radial-gradient(900px 500px at 100% 0%, rgb(139 233 255 / 0.05), transparent 60%);
+    background-attachment: fixed;
+  }
+  ::selection {
+    background: rgb(76 194 255 / 0.35);
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-frost);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-2xl border border-white/[0.06] bg-ink-900/80 shadow-[0_1px_0_0_rgb(255_255_255/0.03)_inset] backdrop-blur-sm;
+  }
+  .card-title {
+    @apply font-display text-[13px] font-semibold tracking-wide text-slate-400 uppercase;
+  }
+  .num {
+    @apply font-display tabular-nums;
+  }
+  .skeleton {
+    @apply rounded-lg bg-ink-800;
+    background-image: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.04), transparent);
+    background-size: 200% 100%;
+    animation: var(--animate-shimmer);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

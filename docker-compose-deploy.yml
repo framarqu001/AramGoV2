@@ -29,6 +29,7 @@ services:
       - DEBUG=${DEBUG}
       - SECRET_KEY=${SECRET_KEY}
       - RIOT_API_KEY=${RIOT_API_KEY}
+      - RIOT_RATE_LIMITS=${RIOT_RATE_LIMITS:-18:1,95:120}
       - DJANGO_ALLOWED_HOSTS=${ALLOWED_HOSTS}
       - CELERY_BROKER_URL=${BROKER_URL}
       - CELERY_RESULT_BACKEND=${BACKEND_URL}
@@ -57,6 +58,7 @@ services:
       - DEBUG=${DEBUG}
       - SECRET_KEY=${SECRET_KEY}
       - RIOT_API_KEY=${RIOT_API_KEY}
+      - RIOT_RATE_LIMITS=${RIOT_RATE_LIMITS:-18:1,95:120}
       - DJANGO_ALLOWED_HOSTS=${ALLOWED_HOSTS}
       - CELERY_BROKER_URL=${BROKER_URL}
       - CELERY_RESULT_BACKEND=${BACKEND_URL}
@@ -80,6 +82,7 @@ services:
       - DEBUG=${DEBUG}
       - SECRET_KEY=${SECRET_KEY}
       - RIOT_API_KEY=${RIOT_API_KEY}
+      - RIOT_RATE_LIMITS=${RIOT_RATE_LIMITS:-18:1,95:120}
       - DJANGO_ALLOWED_HOSTS=${ALLOWED_HOSTS}
       - CELERY_BROKER_URL=${BROKER_URL}
       - CELERY_RESULT_BACKEND=${BACKEND_URL}
@@ -110,7 +113,9 @@ services:
         condition: service_healthy
 
   proxy:
-    build: ./docker/proxy
+    build:
+      context: .
+      dockerfile: docker/proxy/Dockerfile
     restart: always
     depends_on:
       - django
@@ -124,6 +129,7 @@ services:
       - certbot-certs:/etc/letsencrypt
     environment:
       - DOMAIN=${DOMAIN}
+      - ADMIN_URL=${ADMIN_URL:-admin/}
 
   certbot:
     build:

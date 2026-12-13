@@ -19,14 +19,13 @@ from django.urls import include, path
 from django.conf import settings
 from django.conf.urls.static import static
 
-handler404 = 'match_history.views.handlerException'
-handler400 = 'match_history.views.handlerException'
-handler500 = 'match_history.views.handlerException'
+handler404 = 'match_history.views.handler_not_found'
+handler400 = 'match_history.views.handler_bad_request'
+handler500 = 'match_history.views.handler_server_error'
 
 urlpatterns = [
     path(settings.ADMIN_URL, admin.site.urls),
     path("", include("match_history.urls")),
-    path('celery-progress/', include('celery_progress.urls')),
 ]
 if settings.DEBUG_TOOLBAR_ENABLED:
     from debug_toolbar.toolbar import debug_toolbar_urls

@@ -1,17 +1,27 @@
-import logging
+"""JSON API for the React frontend (frontend/). Every view returns JSON; nginx serves the app itself.
 
+    GET  /api/summoners/<name>-<tag>                 profile, stats, champions, teammates
+    GET  /api/summoners/<name>-<tag>/matches?page=N  one page of match history
+    POST /api/summoners/<puuid>/update               queue a refresh (returns a task id)
+    GET  /api/tasks/<task_id>                        progress of an import or refresh
+    GET  /api/champions                              champion win rates on the latest patch
+    GET  /healthz                                    database and Redis health
+"""
+import logging
 from collections import Counter
 
+from celery.result import AsyncResult
+from celery_progress.backend import Progress
 from django.core.cache import cache
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
 from django.db import connection
 from django.db.models import Prefetch
-from django.http import Http404, HttpResponse, HttpResponseRedirect, JsonResponse
-from django.shortcuts import render
-from django.urls import reverse
+from django.http import Http404, JsonResponse
 from django.utils import timezone
-from django.views.decorators.http import require_POST
+from django.views.decorators.csrf import ensure_csrf_cookie
+from django.views.decorators.http import require_GET, require_POST
 
+from AramGoV2.util.current_patch import get_current_patch
 from match_history.models import (
     AccountStats, ChampionStatsPatch, Match, Participant, Summoner, SummonerChampionStats, patch_sort_key,
 )
@@ -34,20 +44,33 @@ UPDATE_RATE_LIMIT = (5, 60)
 MAX_GAME_NAME_LENGTH = 32
 MAX_TAG_LENGTH = 8
 
-NOT_FOUND_MESSAGE = "We couldn't find that summoner. Check the name and tag, for example Name#NA1."
+NOT_FOUND_MESSAGE = "We couldn't find that player. Check the name and tag, for example Name#NA1."
 BAD_ID_MESSAGE = "Enter a Riot ID with a tag, for example Name#NA1."
 RIOT_DOWN_MESSAGE = "Riot's servers aren't responding right now. Please try again in a few minutes."
 SLOW_DOWN_MESSAGE = "Too many searches. Please wait a minute and try again."
+
+DDRAGON = "https://ddragon.leagueoflegends.com/cdn"
 
 
 class RateLimited(Exception):
     pass
 
 
-def _error_page(request, status, message):
-    response = render(request, "match_history/exception.html", {'type': str(status), 'error': message})
-    response.status_code = status
-    return response
+def _error(status, message, **extra):
+    return JsonResponse({"error": message, **extra}, status=status)
+
+
+def handler_not_found(request, exception=None):
+    return _error(404, "Not found")
+
+
+def handler_bad_request(request, exception=None):
+    logger.warning("Bad request for %s: %r", request.path, exception)
+    return _error(400, "Bad request")
+
+
+def handler_server_error(request):
+    return _error(500, "Something went wrong")
 
 
 def _client_ip(request):
@@ -78,139 +101,19 @@ def _parse_riot_id(game_name, tag):
     return game_name, tag
 
 
-def home(request):
-    return render(request, 'match_history/index.html')
-
-
-def about(request):
-    return render(request, "match_history/about.html")
-
-
-def handlerException(request, exception=None):
-    if exception is None:
-        status, message = 500, "Something went wrong"
-    elif isinstance(exception, Http404):
-        status, message = 404, "This Page Does Not Exist"
-    else:
-        status, message = 400, "Bad Request"
-    if status != 404:
-        logger.warning("Error page %s for %s: %r", status, request.path, exception)
-    return _error_page(request, status, message)
-
-
-@require_POST
-def update(request):
-    summoner_id = request.POST.get('summoner_id')
-    if not summoner_id:
-        return JsonResponse({'error': 'Summoner ID is required'}, status=400)
-    if len(summoner_id) > 100 or not Summoner.objects.filter(puuid=summoner_id).exists():
-        return JsonResponse({'error': 'Unknown summoner'}, status=404)
-    if _over_rate_limit(request, "update", UPDATE_RATE_LIMIT):
-        return JsonResponse({'error': SLOW_DOWN_MESSAGE, 'remaining_cooldown': UPDATE_RATE_LIMIT[1]}, status=429)
-
-    task, remaining_cooldown = queue_update(summoner_id)
-    if task is None:
-        return JsonResponse({'error': 'Cooldown active. Please wait.', 'remaining_cooldown': remaining_cooldown},
-                            status=429)
-    return JsonResponse({'task_id': task.id}, status=202)
-
-
-def details(request, game_name: str, tag: str):
+def _lookup(request, game_name, tag):
+    """(summoner, None) or (None, error response) for a Riot ID from the URL."""
     riot_id = _parse_riot_id(game_name, tag)
     if riot_id is None:
-        return _error_page(request, 404, NOT_FOUND_MESSAGE)
+        return None, _error(400, BAD_ID_MESSAGE)
     try:
-        summoner = _find_summoner(request, *riot_id)
+        return _find_summoner(request, *riot_id), None
     except SummonerNotFound:
-        return _error_page(request, 404, NOT_FOUND_MESSAGE)
+        return None, _error(404, NOT_FOUND_MESSAGE)
     except RiotUnavailable:
-        return _error_page(request, 503, RIOT_DOWN_MESSAGE)
+        return None, _error(503, RIOT_DOWN_MESSAGE)
     except RateLimited:
-        return _error_page(request, 429, SLOW_DOWN_MESSAGE)
-
-    # Renamed player (or a link with their old name): send everyone to the current name.
-    canonical = (summoner.normalized_game_name, summoner.normalized_tag_line)
-    if all(canonical) and canonical != riot_id:
-        return HttpResponseRedirect(_profile_url(summoner))
-
-    if summoner.being_parsed:
-        return render(request, 'match_history/details.html', {"task_id": summoner.task_id, "summoner": summoner})
-
-    is_ajax = request.headers.get('x-requested-with') == 'XMLHttpRequest'
-    section = request.GET.get('section')
-    if is_ajax and section == 'update':
-        return JsonResponse({'ok': True})  # older cached pages call this before reloading
-    if not is_ajax:
-        _note_profile_view(summoner)
-
-    paginator = Paginator(_get_match_queryset(summoner), MATCHES_PER_PAGE)
-    page_number = request.GET.get('page', 1)
-
-    if is_ajax and section == 'paginate':
-        try:
-            page = paginator.page(page_number)
-        except (EmptyPage, PageNotAnInteger):  # no more matches to load
-            return HttpResponse(status=204)
-        return render(request, 'match_history/match_list.html', {"matches": _build_match_rows(summoner, page)})
-
-    page_obj = paginator.get_page(page_number)
-    summoner_champion_stats = list(_get_champions_queryset(summoner))
-    main_champ = summoner_champion_stats[0].champion if summoner_champion_stats else None
-
-    context = {
-        "summoner": summoner,
-        "matches": _build_match_rows(summoner, page_obj),
-        "account_stats": _get_account_stats(summoner),
-        "champion_stats": _get_champion_stats_data(summoner_champion_stats),
-        "recent_list": _get_recent(summoner),
-        "main_champ": main_champ,
-    }
-    return render(request, 'match_history/details.html', context)
-
-
-def summoner(request):
-    if request.method != 'POST':
-        return HttpResponseRedirect(reverse("match_history:home"))
-
-    full_name = request.POST.get('full_name') or ''
-    parts = full_name.split("#")
-    riot_id = _parse_riot_id(*parts) if len(parts) == 2 else None
-    if riot_id is None:
-        return _error_page(request, 400, BAD_ID_MESSAGE)
-
-    try:
-        summoner = _find_summoner(request, *riot_id)
-    except SummonerNotFound:
-        return _error_page(request, 404, NOT_FOUND_MESSAGE)
-    except RiotUnavailable:
-        return _error_page(request, 503, RIOT_DOWN_MESSAGE)
-    except RateLimited:
-        return _error_page(request, 429, SLOW_DOWN_MESSAGE)
-    if all((summoner.normalized_game_name, summoner.normalized_tag_line)):
-        return HttpResponseRedirect(_profile_url(summoner))
-    return HttpResponseRedirect(reverse("match_history:details", args=riot_id))
-
-
-def champions(request):
-    patches = ChampionStatsPatch.objects.values_list('patch', flat=True).distinct()
-    latest_patch = max(patches, key=patch_sort_key, default=None)
-
-    champion_data = []
-    if latest_patch:
-        champion_query = ChampionStatsPatch.objects.filter(patch=latest_patch).select_related('champion')
-        for champion_stat in champion_query:
-            champion_data.append((champion_stat.champion.name, (
-                champion_stat.patch,
-                champion_stat.total_played,
-                champion_stat.total_wins,
-                champion_stat.total_losses,
-            )))
-    return render(request, 'match_history/champions.html', {'champion_query': champion_data, 'patch': latest_patch})
-
-
-# ----------------------------------------------------------------------------------------------------------------------
-def _profile_url(summoner):
-    return reverse("match_history:details", args=[summoner.normalized_game_name, summoner.normalized_tag_line])
+        return None, _error(429, SLOW_DOWN_MESSAGE)
 
 
 def _find_summoner(request, game_name, tag):
@@ -262,59 +165,130 @@ def _note_profile_view(summoner):
         queue_update(summoner.puuid)
 
 
-def healthz(request):
-    """For uptime monitors and Docker: 200 if the database and Redis answer, 503 otherwise."""
-    checks = {}
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT 1")
-        checks["database"] = "ok"
-    except Exception as err:
-        checks["database"] = f"error: {type(err).__name__}"
-    try:
-        cache.set("healthz", "ok", timeout=10)
-        checks["cache"] = "ok" if cache.get("healthz") == "ok" else "error"
-    except Exception as err:
-        checks["cache"] = f"error: {type(err).__name__}"
-    healthy = all(value == "ok" for value in checks.values())
-    return JsonResponse(checks, status=200 if healthy else 503)
+# ---------------------------------------------------------------------------------------------------------------------
+# Serialization. Image URLs are built here with one patch lookup per request (the model helpers look it up each call).
+
+class Images:
+    def __init__(self):
+        self.patch = get_current_patch()
+
+    def champion(self, champion):
+        return f"{DDRAGON}/{self.patch}/img/champion/{champion.image_path}" if champion else None
+
+    def item(self, item):
+        return f"{DDRAGON}/{self.patch}/img/item/{item.image_path}" if item else None
+
+    def spell(self, spell):
+        return f"{DDRAGON}/{self.patch}/img/spell/{spell.image_path}" if spell else None
+
+    def profile_icon(self, icon):
+        return f"{DDRAGON}/{self.patch}/img/profileicon/{icon.image_path}" if icon else None
+
+    @staticmethod
+    def rune(rune):
+        return f"{DDRAGON}/img/{rune.image_path}" if rune else None
+
+    @staticmethod
+    def splash(champion):
+        return f"{DDRAGON}/img/champion/splash/{champion.splash_image_path}" if champion else None
+
+
+def _riot_id(summoner):
+    """Name, tag and the URL slug of a player (slug is None if we don't know their Riot ID)."""
+    slug = None
+    if summoner.normalized_game_name and summoner.normalized_tag_line:
+        slug = f"{summoner.normalized_game_name}-{summoner.normalized_tag_line}"
+    return {"gameName": summoner.game_name, "tagLine": summoner.tag_line, "slug": slug}
+
+
+def _ratio(kills, deaths, assists):
+    return round((kills + assists) / deaths, 2) if deaths else None  # None = perfect KDA
+
+
+def _averages(stat):
+    played = stat.total_played
+    return {
+        "games": played,
+        "wins": stat.total_wins,
+        "losses": stat.total_losses,
+        "winrate": round(stat.total_wins / played * 100, 1),
+        "kills": round(stat.total_kills / played, 1),
+        "deaths": round(stat.total_deaths / played, 1),
+        "assists": round(stat.total_assists / played, 1),
+        "kda": _ratio(stat.total_kills, stat.total_deaths, stat.total_assists),
+    }
+
+
+def _summoner_card(summoner, images):
+    return {
+        "puuid": summoner.puuid,
+        **_riot_id(summoner),
+        "level": summoner.summoner_level,
+        "profileIcon": images.profile_icon(summoner.profile_icon),
+        "lastRefreshed": summoner.last_refreshed,
+    }
+
+
+def _participant(participant, match, images):
+    minutes = match.game_duration / 60
+    return {
+        **_riot_id(participant.summoner),
+        "gameName": participant.game_name or participant.summoner.game_name,
+        "puuid": participant.summoner_id,
+        "team": participant.team,
+        "win": participant.win,
+        "champion": {"id": participant.champion.champion_id, "name": participant.champion.name,
+                     "icon": images.champion(participant.champion)},
+        "kills": participant.kills,
+        "deaths": participant.deaths,
+        "assists": participant.assists,
+        "kda": _ratio(participant.kills, participant.deaths, participant.assists),
+        "cs": participant.creep_score,
+        "csPerMin": round(participant.creep_score / minutes, 1) if minutes else 0,
+        "spells": [images.spell(participant.spell1), images.spell(participant.spell2)],
+        "runes": [images.rune(participant.rune1), images.rune(participant.rune2)],
+        "items": [images.item(getattr(participant, f"item{slot}")) for slot in range(1, 7)],
+    }
 
 
 def _match_prefetch():
     return Prefetch('participants', queryset=Participant.objects.select_related(
         'summoner', 'champion', "spell1", "spell2", "rune1", "rune2", "item1", "item2", "item3",
-        'item4', 'item5', 'item6', 'summoner__profile_icon'), to_attr='all_participants')
+        'item4', 'item5', 'item6').order_by('team', 'id'), to_attr='all_participants')
 
 
 def _get_match_queryset(summoner):
     return Match.objects.filter(participants__summoner=summoner).prefetch_related(_match_prefetch())
 
 
-def _build_match_rows(summoner, matches):
-    """Turn matches into (match, main participant, blue team, red team, stats) rows for the templates.
-
-    Matches where the summoner's own row is missing (e.g. their champion wasn't in the DB yet) are skipped
-    instead of crashing the page.
-    """
+def _build_matches(summoner, matches, images):
+    """Serialize matches from the summoner's point of view. Matches without the summoner's own row
+    (e.g. their champion wasn't in the DB yet) are skipped instead of breaking the page."""
     rows = []
     for match in matches:
-        main_participant = None
-        blue_team, red_team = [], []
-        for participant in match.all_participants:
-            if participant.summoner_id == summoner.pk:
-                main_participant = participant
-            (blue_team if participant.team == Match.BLUE_TEAM else red_team).append(participant)
-        if main_participant is None:
+        players = [_participant(p, match, images) for p in match.all_participants]
+        me = next((p for p in players if p["puuid"] == summoner.pk), None)
+        if me is None:
             continue
-
-        deaths = main_participant.deaths
-        kda = (main_participant.kills + main_participant.assists) / deaths if deaths else 0
-        cs_min = main_participant.creep_score / (match.game_duration / 60) if match.game_duration > 0 else 0
-        rows.append((match, main_participant, blue_team, red_team, {"kda": f"{kda:.2f}", "cs_min": f"{cs_min:.1f}"}))
+        team_kills = sum(p["kills"] for p in players if p["team"] == me["team"])
+        rows.append({
+            "id": match.match_id,
+            "gameStart": match.game_start,
+            "duration": match.game_duration,
+            "patch": match.get_patch(),
+            "win": me["win"],
+            "me": me,
+            "killParticipation": round((me["kills"] + me["assists"]) / team_kills * 100) if team_kills else 0,
+            "teams": [
+                {"id": team, "win": any(p["win"] for p in players if p["team"] == team),
+                 "players": [p for p in players if p["team"] == team]}
+                for team in (Match.BLUE_TEAM, Match.RED_TEAM)
+            ],
+        })
     return rows
 
 
-def _get_recent(summoner, sample_size=50, limit=7):
+def _get_recent(summoner, images, sample_size=50, limit=7):
     """Teammates the summoner played with most in their last `sample_size` games."""
     recent_ids = list(Match.objects.filter(participants__summoner=summoner)
                       .values_list('match_id', flat=True)[:sample_size])
@@ -333,61 +307,161 @@ def _get_recent(summoner, sample_size=50, limit=7):
     top = [(sid, count) for sid, count in games.most_common(limit) if count > 1]
     summoners = Summoner.objects.select_related('profile_icon').in_bulk([sid for sid, _ in top])
 
-    recent_stats = []
+    players = []
     for summoner_id, played in top:
         won = wins[summoner_id]
-        recent_stats.append({
-            'participant': summoners[summoner_id],
-            'total_wins': won,
-            'total_losses': played - won,
-            'winrate': int(round(won / played * 100)),
+        players.append({
+            **_summoner_card(summoners[summoner_id], images),
+            "games": played,
+            "wins": won,
+            "losses": played - won,
+            "winrate": round(won / played * 100),
         })
-    return len(recent_ids), recent_stats
+    return {"sampleSize": len(recent_ids), "players": players}
 
 
-def _trim(value, digits):
-    return f"{value:.{digits}f}".rstrip('0').rstrip('.')
-
-
-def _averages(stat):
-    played = stat.total_played
-    kills, deaths, assists = stat.total_kills / played, stat.total_deaths / played, stat.total_assists / played
-    kda = (kills + assists) / deaths if deaths else 0
-    return {
-        "total_played": played,
-        "total_wins": stat.total_wins,
-        "total_losses": stat.total_losses,
-        "winrate": int(round(stat.total_wins / played * 100)),
-        "kills": _trim(kills, 1),
-        "deaths": _trim(deaths, 1),
-        "assists": _trim(assists, 1),
-        "kda": _trim(kda, 2),
-    }
-
-
-def _get_champion_stats_data(summoner_champion_stats):
-    if not summoner_champion_stats:
-        return None
-    return [(stat.champion, {**_averages(stat), "year": stat.year})
-            for stat in summoner_champion_stats if stat.total_played > 0]
+def _get_champion_stats(summoner, images):
+    latest_year = (SummonerChampionStats.objects.filter(summoner=summoner).order_by('-year')
+                   .values_list('year', flat=True).first())
+    if not latest_year:
+        return []
+    stats = (SummonerChampionStats.objects.filter(summoner=summoner, year=latest_year, total_played__gt=0)
+             .order_by('-total_played').select_related('champion')[:7])
+    return [{
+        "champion": {"id": s.champion.champion_id, "name": s.champion.name, "icon": images.champion(s.champion),
+                     "splash": images.splash(s.champion)},
+        "year": s.year,
+        **_averages(s),
+    } for s in stats]
 
 
 def _get_account_stats(summoner):
     account_stats = AccountStats.objects.filter(summoner=summoner).order_by('-year').first()
     if not account_stats or account_stats.total_played == 0:
         return None
+    thrown = account_stats.snowballs_thrown
     return {
         **_averages(account_stats),
-        "snowballs_hitrate": account_stats.get_snowball_percent(),
-        'snowballs_thrown': account_stats.snowballs_thrown,
-        'year': account_stats.year,
+        "year": account_stats.year,
+        "snowballsThrown": thrown,
+        "snowballsHit": account_stats.snowball_hits,
+        "snowballHitRate": round(account_stats.snowball_hits / thrown * 100) if thrown else None,
     }
 
 
-def _get_champions_queryset(summoner):
-    latest_year = (SummonerChampionStats.objects.filter(summoner=summoner).order_by('-year')
-                   .values_list('year', flat=True).first())
-    if not latest_year:
-        return SummonerChampionStats.objects.none()
-    return (SummonerChampionStats.objects.filter(summoner=summoner, year=latest_year)
-            .order_by('-total_played').select_related('champion')[:7])
+# ---------------------------------------------------------------------------------------------------------------------
+# Endpoints
+
+@require_GET
+@ensure_csrf_cookie  # the frontend sends this cookie back as X-CSRFToken when it POSTs an update
+def summoner_profile(request, game_name: str, tag: str):
+    summoner, error = _lookup(request, game_name, tag)
+    if error:
+        return error
+
+    images = Images()
+    data = {"summoner": _summoner_card(summoner, images)}
+    if summoner.being_parsed:
+        return JsonResponse({**data, "status": "importing", "taskId": summoner.task_id})
+
+    _note_profile_view(summoner)
+    champions = _get_champion_stats(summoner, images)
+    return JsonResponse({
+        **data,
+        "status": "ready",
+        "accountStats": _get_account_stats(summoner),
+        "champions": champions,
+        "recentlyPlayedWith": _get_recent(summoner, images),
+        "splash": champions[0]["champion"]["splash"] if champions else None,
+    })
+
+
+@require_GET
+def summoner_matches(request, game_name: str, tag: str):
+    summoner, error = _lookup(request, game_name, tag)
+    if error:
+        return error
+    paginator = Paginator(_get_match_queryset(summoner), MATCHES_PER_PAGE)
+    try:
+        page = paginator.page(request.GET.get('page', 1))
+    except PageNotAnInteger:
+        return _error(400, "page must be a number")
+    except EmptyPage:
+        return JsonResponse({"matches": [], "page": None, "hasMore": False, "total": paginator.count})
+    return JsonResponse({
+        "matches": _build_matches(summoner, page, Images()),
+        "page": page.number,
+        "hasMore": page.has_next(),
+        "total": paginator.count,
+    })
+
+
+@require_POST
+def summoner_update(request, puuid: str):
+    if len(puuid) > 100 or not Summoner.objects.filter(puuid=puuid).exists():
+        return _error(404, "Unknown player")
+    if _over_rate_limit(request, "update", UPDATE_RATE_LIMIT):
+        return _error(429, SLOW_DOWN_MESSAGE, remainingCooldown=UPDATE_RATE_LIMIT[1])
+
+    task, remaining_cooldown = queue_update(puuid)
+    if task is None:
+        return _error(429, "Updated recently. Try again soon.", remainingCooldown=remaining_cooldown)
+    return JsonResponse({"taskId": task.id}, status=202)
+
+
+@require_GET
+def task_progress(request, task_id: str):
+    if len(task_id) > 100:
+        raise Http404
+    info = Progress(AsyncResult(task_id)).get_info()
+    progress = info.get("progress") or {}
+    return JsonResponse({
+        "state": info.get("state"),
+        "complete": bool(info.get("complete")),
+        "success": info.get("success"),
+        "current": progress.get("current", 0),
+        "total": progress.get("total", 0),
+        "percent": progress.get("percent", 0),
+    })
+
+
+@require_GET
+def champions(request):
+    patches = ChampionStatsPatch.objects.values_list('patch', flat=True).distinct()
+    latest_patch = max(patches, key=patch_sort_key, default=None)
+    images = Images()
+    rows = []
+    if latest_patch:
+        stats = ChampionStatsPatch.objects.filter(patch=latest_patch, total_played__gt=0).select_related('champion')
+        total_games = sum(s.total_played for s in stats) / 10 or 1  # ten champions per game
+        for s in stats:
+            rows.append({
+                "champion": {"id": s.champion.champion_id, "name": s.champion.name,
+                             "title": s.champion.title, "icon": images.champion(s.champion)},
+                "games": s.total_played,
+                "wins": s.total_wins,
+                "losses": s.total_losses,
+                "winrate": round(s.total_wins / s.total_played * 100, 2),
+                "pickrate": round(s.total_played / total_games * 100, 2),
+            })
+        rows.sort(key=lambda r: r["winrate"], reverse=True)
+    return JsonResponse({"patch": latest_patch, "champions": rows})
+
+
+@require_GET
+def healthz(request):
+    """For uptime monitors and Docker: 200 if the database and Redis answer, 503 otherwise."""
+    checks = {}
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+        checks["database"] = "ok"
+    except Exception as err:
+        checks["database"] = f"error: {type(err).__name__}"
+    try:
+        cache.set("healthz", "ok", timeout=10)
+        checks["cache"] = "ok" if cache.get("healthz") == "ok" else "error"
+    except Exception as err:
+        checks["cache"] = f"error: {type(err).__name__}"
+    healthy = all(value == "ok" for value in checks.values())
+    return JsonResponse(checks, status=200 if healthy else 503)

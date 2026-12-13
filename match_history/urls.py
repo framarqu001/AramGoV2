@@ -1,16 +1,13 @@
-from django.urls import path, include
+from django.urls import path
 
 from . import views
 
 app_name = "match_history"
-
 urlpatterns = [
-    path("", views.home, name="home"),
-    path("summoner/<str:game_name>-<str:tag>", views.details, name="details"),
-    path("champions/",views.champions, name="champions"),
-    path("summoner/", views.summoner, name="summoner"),  # Ensure this line exists
-    path("update/", views.update, name="update"),
-    path("about/", views.about, name="about"),
+    path("api/summoners/<str:game_name>-<str:tag>", views.summoner_profile, name="summoner"),
+    path("api/summoners/<str:game_name>-<str:tag>/matches", views.summoner_matches, name="matches"),
+    path("api/summoners/<str:puuid>/update", views.summoner_update, name="update"),
+    path("api/tasks/<str:task_id>", views.task_progress, name="task"),
+    path("api/champions", views.champions, name="champions"),
     path("healthz", views.healthz, name="healthz"),
-
 ]
