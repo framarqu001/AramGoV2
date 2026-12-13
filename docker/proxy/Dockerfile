@@ -1,4 +1,4 @@
-FROM nginx:1.23.0-alpine
+FROM nginx:1.28-alpine
 
 COPY ./nginx/* /etc/nginx/
 COPY ./run.sh /run.sh

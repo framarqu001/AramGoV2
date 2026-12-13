@@ -11,5 +11,6 @@ urlpatterns = [
     path("summoner/", views.summoner, name="summoner"),  # Ensure this line exists
     path("update/", views.update, name="update"),
     path("about/", views.about, name="about"),
+    path("healthz", views.healthz, name="healthz"),
 
 ]

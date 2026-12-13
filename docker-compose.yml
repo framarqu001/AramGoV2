@@ -9,10 +9,10 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data/
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
 
   redis:
-    image: "redis:alpine"
+    image: "redis:7-alpine"
     expose:
       - 6379
 
@@ -23,13 +23,13 @@ services:
       /bin/sh -c "python manage.py wait_for_db &&
               python manage.py makemigrations &&
               python manage.py migrate &&
-              python manage.py populate_assets &&
+              python manage.py populate_assets --if-changed &&
               python manage.py runserver 0.0.0.0:8000"
     volumes:
       - .:/code
       - ./web:/vol/web
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       - DEBUG=${DEBUG}
       - SECRET_KEY=${SECRET_KEY}
@@ -47,6 +47,25 @@ services:
   celery:
     build: .
     command: celery -A AramGoV2 worker --loglevel=info
+    volumes:
+      - .:/code
+    environment:
+      - DEBUG=${DEBUG}
+      - SECRET_KEY=${SECRET_KEY}
+      - RIOT_API_KEY=${RIOT_API_KEY}
+      - DJANGO_ALLOWED_HOSTS=${ALLOWED_HOSTS}
+      - CELERY_BROKER_URL=${BROKER_URL}
+      - CELERY_RESULT_BACKEND=${BACKEND_URL}
+      - POSTGRES_NAME=${DB_NAME}
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+    depends_on:
+      - pgdb
+      - redis
+
+  celery-beat:
+    build: .
+    command: celery -A AramGoV2 beat --loglevel=info --schedule /tmp/celerybeat-schedule
     volumes:
       - .:/code
     environment:

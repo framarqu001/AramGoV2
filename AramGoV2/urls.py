@@ -24,7 +24,7 @@ handler400 = 'match_history.views.handlerException'
 handler500 = 'match_history.views.handlerException'
 
 urlpatterns = [
-    path('admin/', admin.site.urls),
+    path(settings.ADMIN_URL, admin.site.urls),
     path("", include("match_history.urls")),
     path('celery-progress/', include('celery_progress.urls')),
 ]

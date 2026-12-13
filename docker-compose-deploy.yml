@@ -10,8 +10,13 @@ services:
       - POSTGRES_DB=${DB_NAME}
       - POSTGRES_USER=${DB_USER}
       - POSTGRES_PASSWORD=${DB_PASSWORD}
-    ports:
-      - "5432:5432"
+    # No published port: only the other containers can reach the database.
+    # (Docker-published ports bypass ufw, so "5432:5432" put Postgres on the public internet.)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   django:
     build:
@@ -30,18 +35,23 @@ services:
       - POSTGRES_NAME=${DB_NAME}
       - POSTGRES_USER=${DB_USER}
       - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - ADMIN_URL=${ADMIN_URL:-admin/}
     depends_on:
-      - pgdb
-      - redis
+      pgdb:
+        condition: service_healthy
+      redis:
+        condition: service_started
 
 
   redis:
-    image: "redis:alpine"
+    image: "redis:7-alpine"
+    restart: always
     expose:
       - 6379
 
   celery:
     build: .
+    restart: always
     command: celery -A AramGoV2 worker --loglevel=info
     environment:
       - DEBUG=${DEBUG}
@@ -53,9 +63,34 @@ services:
       - POSTGRES_NAME=${DB_NAME}
       - POSTGRES_USER=${DB_USER}
       - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - ADMIN_URL=${ADMIN_URL:-admin/}
     depends_on:
-      - pgdb
-      - redis
+      pgdb:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  # Runs the scheduled jobs: auto-refresh viewed profiles, restart stuck imports, load new patches.
+  # Exactly one beat container may run.
+  celery-beat:
+    build: .
+    restart: always
+    command: celery -A AramGoV2 beat --loglevel=info --schedule /tmp/celerybeat-schedule
+    environment:
+      - DEBUG=${DEBUG}
+      - SECRET_KEY=${SECRET_KEY}
+      - RIOT_API_KEY=${RIOT_API_KEY}
+      - DJANGO_ALLOWED_HOSTS=${ALLOWED_HOSTS}
+      - CELERY_BROKER_URL=${BROKER_URL}
+      - CELERY_RESULT_BACKEND=${BACKEND_URL}
+      - POSTGRES_NAME=${DB_NAME}
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+    depends_on:
+      pgdb:
+        condition: service_healthy
+      redis:
+        condition: service_started
 
   proxy:
     build: ./docker/proxy

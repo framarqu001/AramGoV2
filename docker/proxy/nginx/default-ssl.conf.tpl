@@ -1,3 +1,10 @@
+# Shared by every server block below (conf.d files are included inside nginx's http block).
+server_tokens off;
+# 10 requests/second per client IP, with bursts; protects Django and the Riot API quota.
+limit_req_zone $binary_remote_addr zone=perip:10m rate=10r/s;
+limit_req_status 429;
+limit_conn_zone $binary_remote_addr zone=connperip:10m;
+
 server {
     listen 80;
     server_name ${DOMAIN} www.${DOMAIN};
@@ -23,9 +30,21 @@ server {
     ssl_dhparam /vol/proxy/ssl-dhparams.pem;
 
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "same-origin" always;
 
     location /static {
         alias /vol/static;
+        expires 7d;
+        add_header Cache-Control "public";
+        # add_header in a location replaces the server-level ones, so repeat them here.
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    # Never serve dotfiles (.env, .git) even if one ends up in a static folder.
+    location ~ /\.(?!well-known) {
+        deny all;
     }
 
 
@@ -35,8 +54,11 @@ server {
 
 
     location / {
+        limit_req            zone=perip burst=40 nodelay;
+        limit_conn           connperip 20;
         uwsgi_pass           ${APP_HOST}:${APP_PORT};
         include              /etc/nginx/uwsgi_params;
-        client_max_body_size 10M;
+        uwsgi_read_timeout   60s;
+        client_max_body_size 1M;
     }
 }

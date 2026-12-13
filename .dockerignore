@@ -2,17 +2,22 @@
 .git
 .gitignore
 
-# Docker
-.docker
+# Secrets and local data: never bake these into an image
+.env
+.env.*
+!.env-sample
+*.sqlite3
+sql.txt
+web/
+data/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
 
 # Python
-app/__pycache__/
-app/*/__pycache__/
-app/*/*/__pycache__/
-app/*/*/*/__pycache__/
-.env/
+**/__pycache__/
+**/*.py[cod]
 .venv/
 venv/
-
-# Local PostgreSQL data
-data/
