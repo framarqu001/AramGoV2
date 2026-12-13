@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AramGo · ARAM stats and match history</title>
+    <meta name="description" content="ARAM match history, player stats and champion win rates for League of Legends." />
+    <meta name="theme-color" content="#0a0d14" />
+    <link rel="icon" href="/poro-fed.png" />
+    <!-- Google Analytics: page views are sent from src/main.tsx on every route change. -->
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-CXNDVZP1ZZ"></script>
+    <script>
+      window.dataLayer = window.dataLayer || [];
+      function gtag() { dataLayer.push(arguments); }
+      gtag("js", new Date());
+      gtag("config", "G-CXNDVZP1ZZ", { send_page_view: false });
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

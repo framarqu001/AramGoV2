@@ -16,28 +16,5 @@ server {
         root /vol/www/;
     }
 
-    location / {
-        limit_req            zone=perip burst=40 nodelay;
-        limit_conn           connperip 20;
-        set $app_upstream    ${APP_HOST}:${APP_PORT};
-        uwsgi_pass           $app_upstream;
-        include              /etc/nginx/uwsgi_params;
-        uwsgi_read_timeout   60s;
-        client_max_body_size 1M;
-    }
-
-    location /static {
-        alias /vol/static;
-        expires 7d;
-        add_header Cache-Control "public";
-    }
-
-    # Never serve dotfiles (.env, .git) even if one ends up in a static folder.
-    location ~ /\.(?!well-known) {
-        deny all;
-    }
-
-    location = /riot.txt {
-        alias /vol/static/static/match_history/texts/riot.txt;
-    }
+    include /etc/nginx/app.conf;
 }

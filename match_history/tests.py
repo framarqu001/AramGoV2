@@ -370,6 +370,7 @@ class ViewTests(StaticDataMixin, TestCase):
         self.update_delay.return_value.id = "update-task"
         self.process_delay = self._patch("match_history.tasks.process_matches.delay")
         self.process_delay.return_value.task_id = "task-1"
+        self._patch("match_history.views.get_current_patch").return_value = "14.17.1"  # no Data Dragon calls
 
     def _patch(self, target):
         patcher = patch(target)
@@ -389,36 +390,59 @@ class ViewTests(StaticDataMixin, TestCase):
                                        game_name=puuid, spell1=self.snowball, spell2=self.flash)
         return match
 
-    def test_details_page_renders(self):
+    def _profile(self, riot_id):
+        return self.client.get(f"/api/summoners/{riot_id}")
+
+    def test_profile_and_matches(self):
         self._add_match("NA1_1", 10)
         self._add_match("NA1_2", 20)
         AccountStats.objects.create(summoner=self.main, total_played=2, total_wins=2, total_kills=2,
                                     total_deaths=2, total_assists=2, year=2024)
-        response = self.client.get(reverse("match_history:details", args=["Main Guy", "NA1"]))
+        response = self._profile("mainguy-na1")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(response.context["matches"]), 2)
-        games_played, recent = response.context["recent_list"]
-        self.assertEqual(games_played, 2)
-        self.assertEqual({r["participant"].puuid for r in recent}, {"mate1", "mate2", "mate3", "mate4"})
-        self.assertEqual(recent[0]["total_wins"], 2)
+        data = response.json()
+        self.assertEqual(data["status"], "ready")
+        self.assertEqual(data["summoner"]["slug"], "mainguy-na1")
+        self.assertEqual(data["accountStats"]["winrate"], 100)
+        recent = data["recentlyPlayedWith"]
+        self.assertEqual(recent["sampleSize"], 2)
+        self.assertEqual({p["puuid"] for p in recent["players"]}, {"mate1", "mate2", "mate3", "mate4"})
+        self.assertEqual(recent["players"][0]["wins"], 2)
+        self.assertIn("csrftoken", response.cookies)
 
-    def test_build_match_rows_skips_matches_without_summoner(self):
-        from match_history.views import _build_match_rows, _get_match_queryset
+        page = self.client.get("/api/summoners/mainguy-na1/matches").json()
+        self.assertEqual((page["total"], page["hasMore"], len(page["matches"])), (2, False, 2))
+        match = page["matches"][0]
+        self.assertEqual(match["id"], "NA1_1")  # newest first
+        self.assertEqual(match["me"]["puuid"], "main")
+        self.assertEqual([len(t["players"]) for t in match["teams"]], [5, 5])
+        self.assertEqual(self.client.get("/api/summoners/mainguy-na1/matches?page=9").json()["matches"], [])
+        self.assertEqual(self.client.get("/api/summoners/mainguy-na1/matches?page=x").status_code, 400)
+
+    def test_match_history_uses_a_bounded_number_of_queries(self):
+        for i in range(10):
+            self._add_match(f"NA1_{i}", i)
+        with CaptureQueriesContext(connection) as queries:
+            self.client.get("/api/summoners/mainguy-na1/matches")
+        self.assertLess(len(queries), 10)
+
+    def test_build_matches_skips_matches_without_summoner(self):
+        from match_history.views import Images, _build_matches, _get_match_queryset
         self._add_match("NA1_1", 10, include_main=False)
-        rows = _build_match_rows(self.main, _get_match_queryset(Summoner.objects.get(puuid="other0")))
+        rows = _build_matches(self.main, _get_match_queryset(Summoner.objects.get(puuid="other0")), Images())
         self.assertEqual(rows, [])
 
     def test_viewing_a_stale_profile_refreshes_it_automatically(self):
         Summoner.objects.filter(pk="main").update(last_refreshed=timezone.now() - timedelta(hours=2))
-        self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
+        self._profile("mainguy-na1")
         self.update_delay.assert_called_once_with("main")
         self.assertIsNotNone(Summoner.objects.get(pk="main").last_viewed)
         # Reloading doesn't queue another refresh during the cooldown.
-        self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
+        self._profile("mainguy-na1")
         self.assertEqual(self.update_delay.call_count, 1)
 
     def test_viewing_a_fresh_profile_does_not_refresh(self):
-        self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
+        self._profile("mainguy-na1")
         self.update_delay.assert_not_called()
 
     def test_healthz(self):
@@ -427,58 +451,66 @@ class ViewTests(StaticDataMixin, TestCase):
         self.assertEqual(response.json(), {"database": "ok", "cache": "ok"})
 
     def test_update_cooldown_is_per_summoner_not_per_session(self):
-        url = reverse("match_history:update")
-        self.assertEqual(self.client.post(url, {"summoner_id": "main"}).status_code, 202)
+        self.assertEqual(self.client.post("/api/summoners/main/update").status_code, 202)
         self.client.cookies.clear()
-        self.assertEqual(self.client.post(url, {"summoner_id": "main"}).status_code, 429)
-        self.assertEqual(self.client.post(url, {"summoner_id": "ghost"}).status_code, 404)
+        response = self.client.post("/api/summoners/main/update")
+        self.assertEqual(response.status_code, 429)
+        self.assertGreater(response.json()["remainingCooldown"], 0)
+        self.assertEqual(self.client.post("/api/summoners/ghost/update").status_code, 404)
+        self.assertEqual(self.client.get("/api/summoners/main/update").status_code, 405)
+
+    def test_update_requires_csrf_token(self):
+        client = self.client_class(enforce_csrf_checks=True)
+        self.assertEqual(client.post("/api/summoners/main/update").status_code, 403)
+        client.get("/api/summoners/mainguy-na1")  # sets the cookie, as the frontend does
+        token = client.cookies["csrftoken"].value
+        self.assertEqual(client.post("/api/summoners/main/update", HTTP_X_CSRFTOKEN=token).status_code, 202)
+
+    def test_task_progress(self):
+        with patch("match_history.views.Progress") as progress:
+            progress.return_value.get_info.return_value = {
+                "state": "PROGRESS", "complete": False, "success": None,
+                "progress": {"current": 3, "total": 10, "percent": 30}}
+            data = self.client.get("/api/tasks/abc").json()
+        self.assertEqual((data["state"], data["current"], data["total"], data["percent"]), ("PROGRESS", 3, 10, 30))
 
     def test_unknown_summoner_is_cached_as_not_found(self):
-        url = reverse("match_history:details", args=["nobody", "na1"])
-        self.assertEqual(self.client.get(url).status_code, 404)
-        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self._profile("nobody-na1").status_code, 404)
+        self.assertEqual(self._profile("nobody-na1").status_code, 404)
         self.assertEqual(self.riot.calls, 1)
 
-    def test_expired_api_key_shows_riot_unavailable_page(self):
+    def test_expired_api_key_shows_riot_unavailable(self):
         self.riot.error = riot_error(401)
-        response = self.client.get(reverse("match_history:details", args=["somebody", "na1"]))
+        response = self._profile("somebody-na1")
         self.assertEqual(response.status_code, 503)
-        self.assertContains(response, "try again in a few minutes", status_code=503)
+        self.assertIn("try again in a few minutes", response.json()["error"])
         self.assertIsNone(cache.get("summoner-miss-somebody-na1"))  # not remembered as "not found"
         # ...and Riot isn't asked again for a minute.
-        self.client.get(reverse("match_history:details", args=["other", "na1"]))
+        self._profile("other-na1")
         self.assertEqual(self.riot.calls, 1)
-
-    def test_search_with_expired_key_shows_riot_unavailable_page(self):
-        self.riot.error = riot_error(401)
-        response = self.client.post(reverse("match_history:summoner"), {"full_name": "lowkeysavagé#NA1"})
-        self.assertEqual(response.status_code, 503)
 
     def test_known_player_is_still_shown_when_riot_is_down(self):
         Summoner.objects.filter(pk="main").update(name_checked_at=None)  # would normally be re-checked
         self.riot.error = riot_error(503)
-        response = self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self._profile("mainguy-na1").status_code, 200)
 
     def test_new_lookups_are_rate_limited_per_ip(self):
-        codes = [self.client.get(reverse("match_history:details", args=[f"name{i}", "na1"])).status_code
-                 for i in range(12)]
+        codes = [self._profile(f"name{i}-na1").status_code for i in range(12)]
         self.assertEqual(codes[:10], [404] * 10)
         self.assertEqual(codes[10:], [429, 429])
         # Players already confirmed in the database are still served.
-        self.assertEqual(self.client.get(reverse("match_history:details", args=["mainguy", "na1"])).status_code, 200)
+        self.assertEqual(self._profile("mainguy-na1").status_code, 200)
 
     def test_invalid_riot_ids_never_reach_riot(self):
-        for full_name in ["no tag here", "a#b#c", "#NA1", "name#", "x" * 40 + "#NA1", "name#NA1!!"]:
-            response = self.client.post(reverse("match_history:summoner"), {"full_name": full_name})
-            self.assertEqual(response.status_code, 400, full_name)
-        self.assertEqual(self.client.get(reverse("match_history:details", args=["x" * 40, "na1"])).status_code, 404)
+        for riot_id in ["x" * 40 + "-na1", "name-NA1!!", "name-" + "t" * 9]:
+            self.assertEqual(self._profile(riot_id).status_code, 400, riot_id)
+        self.assertEqual(self._profile("notag").status_code, 404)  # no route without a tag
         self.assertEqual(self.riot.calls, 0)
 
     def test_new_summoner_starts_import(self):
         self.riot.accounts["new"] = ("New Player", "NA1")
-        response = self.client.get(reverse("match_history:details", args=["newplayer", "na1"]))
-        self.assertEqual(response.status_code, 200)
+        data = self._profile("New Player-NA1").json()
+        self.assertEqual((data["status"], data["taskId"], data["summoner"]["slug"]), ("importing", "task-1", "newplayer-na1"))
         self.process_delay.assert_called_once_with("new")
         saved = Summoner.objects.get(puuid="new")
         self.assertEqual((saved.game_name, saved.task_id), ("New Player", "task-1"))
@@ -488,21 +520,23 @@ class ViewTests(StaticDataMixin, TestCase):
         Summoner.objects.create(puuid="mate", game_name="Mate", tag_line="NA1", normalized_game_name="mate",
                                 normalized_tag_line="na1")
         self.riot.accounts["mate"] = ("Mate", "NA1")
-        self.client.get(reverse("match_history:details", args=["mate", "na1"]))
+        self._profile("mate-na1")
         self.process_delay.assert_called_once_with("mate")
 
-    def test_search_redirects_to_current_name(self):
-        response = self.client.post(reverse("match_history:summoner"), {"full_name": "Main Guy#NA1"})
-        self.assertRedirects(response, reverse("match_history:details", args=["mainguy", "na1"]),
-                             fetch_redirect_response=False)
+    def test_champions_uses_latest_patch(self):
+        ChampionStatsPatch.objects.create(champion=self.aatrox, patch="14.9", total_played=5, total_wins=1)
+        ChampionStatsPatch.objects.create(champion=self.aatrox, patch="14.17", total_played=8, total_wins=6)
+        ChampionStatsPatch.objects.create(champion=self.ahri, patch="14.17", total_played=2, total_wins=0)
+        data = self.client.get("/api/champions").json()
+        self.assertEqual(data["patch"], "14.17")
+        self.assertEqual([r["champion"]["id"] for r in data["champions"]], ["Aatrox", "Ahri"])
+        self.assertEqual((data["champions"][0]["games"], data["champions"][0]["winrate"]), (8, 75.0))
+        self.assertEqual(data["champions"][0]["pickrate"], 800.0)  # 8 picks in 10 champion slots = 1 game
 
-    def test_champions_page_uses_latest_patch(self):
-        ChampionStatsPatch.objects.create(champion=self.aatrox, patch="14.9", total_played=5)
-        ChampionStatsPatch.objects.create(champion=self.aatrox, patch="14.17", total_played=7)
-        response = self.client.get(reverse("match_history:champions"))
-        self.assertEqual(response.context["patch"], "14.17")
-        self.assertEqual(response.context["champion_query"][0][1][1], 7)
-
+    def test_unknown_urls_return_json_404(self):
+        response = self.client.get("/api/nope")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json(), {"error": "Not found"})
 
 
 class IdentityTests(StaticDataMixin, TestCase):
@@ -513,6 +547,9 @@ class IdentityTests(StaticDataMixin, TestCase):
         self.create_static_data()
         self.riot = FakeRiot()
         patcher = patch("match_history.util.identity.SummonerManager", return_value=self.riot)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+        patcher = patch("match_history.views.get_current_patch", return_value="14.17.1")
         self.addCleanup(patcher.stop)
         patcher.start()
         for target in ("match_history.tasks.process_matches.delay", "match_history.tasks.update_matches.delay"):
@@ -539,18 +576,17 @@ class IdentityTests(StaticDataMixin, TestCase):
     def test_old_name_redirects_to_new_name(self):
         self._player("p1", "Old Name")
         self.riot.accounts["p1"] = ("New Name", "NA1")
-        response = self.client.get(reverse("match_history:details", args=["oldname", "na1"]))
-        self.assertRedirects(response, reverse("match_history:details", args=["newname", "na1"]),
-                             fetch_redirect_response=False)
+        response = self.client.get("/api/summoners/oldname-na1")
+        self.assertEqual(response.json()["summoner"]["slug"], "newname-na1")  # the frontend moves to this URL
         self.assertEqual(Summoner.objects.get(pk="p1").game_name, "New Name")
 
     def test_name_taken_over_by_another_player_shows_the_new_owner(self):
         self._player("p1", "Cool Name", name_checked_at=timezone.now() - timedelta(days=3))
         self.riot.accounts["p1"] = ("Renamed", "NA1")
         self.riot.accounts["p2"] = ("Cool Name", "NA1")
-        response = self.client.get(reverse("match_history:details", args=["coolname", "na1"]))
+        response = self.client.get("/api/summoners/coolname-na1")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.context["summoner"].pk, "p2")
+        self.assertEqual(response.json()["summoner"]["puuid"], "p2")
         # The previous owner can't be found by that name any more, and their rows are untouched.
         self.assertEqual(Summoner.objects.get(pk="p1").normalized_game_name, "renamed")
         self.assertEqual(list(Summoner.objects.filter(normalized_game_name="coolname").values_list("pk", flat=True)),
@@ -563,7 +599,7 @@ class IdentityTests(StaticDataMixin, TestCase):
         self.riot.old_key_puuids.add("old-key-puuid")
         self.riot.accounts["new-key-puuid"] = ("Main Guy", "NA1")
 
-        response = self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
+        response = self.client.get("/api/summoners/mainguy-na1")
         self.assertEqual(response.status_code, 200)
         self.assertFalse(Summoner.objects.filter(pk="old-key-puuid").exists())
         new = Summoner.objects.get(pk="new-key-puuid")

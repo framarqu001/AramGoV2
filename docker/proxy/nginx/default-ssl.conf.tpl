@@ -36,33 +36,5 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "same-origin" always;
 
-    location /static {
-        alias /vol/static;
-        expires 7d;
-        add_header Cache-Control "public";
-        # add_header in a location replaces the server-level ones, so repeat them here.
-        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-        add_header X-Content-Type-Options "nosniff" always;
-    }
-
-    # Never serve dotfiles (.env, .git) even if one ends up in a static folder.
-    location ~ /\.(?!well-known) {
-        deny all;
-    }
-
-
-    location = /riot.txt {
-        alias /vol/static/static/match_history/texts/riot.txt;
-    }
-
-
-    location / {
-        limit_req            zone=perip burst=40 nodelay;
-        limit_conn           connperip 20;
-        set $app_upstream    ${APP_HOST}:${APP_PORT};
-        uwsgi_pass           $app_upstream;
-        include              /etc/nginx/uwsgi_params;
-        uwsgi_read_timeout   60s;
-        client_max_body_size 1M;
-    }
+    include /etc/nginx/app.conf;
 }
