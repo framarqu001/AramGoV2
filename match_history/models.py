@@ -1,6 +1,5 @@
 import pytz
 from django.db import models
-from django.db.models import F
 from django.urls import reverse
 from django.utils import timezone
 
@@ -94,6 +93,18 @@ class Summoner(models.Model):
     being_parsed = models.BooleanField(default=False)
     parsed_matches = models.IntegerField(default=False)
     total_matches = models.IntegerField(default=0)
+    # Automation bookkeeping: when someone last looked at the profile, when we last pulled new games,
+    # and when the current import started (so stuck imports can be found and restarted).
+    last_viewed = models.DateTimeField(null=True, blank=True)
+    last_refreshed = models.DateTimeField(null=True, blank=True)
+    parse_started_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['normalized_game_name', 'normalized_tag_line'], name='summoner_riot_id_idx'),
+            models.Index(fields=['being_parsed', 'parse_started_at'], name='summoner_parsing_idx'),
+            models.Index(fields=['last_viewed'], name='summoner_last_viewed_idx'),
+        ]
 
     def get_matches_queryset(self):
         return Match.objects.filter(participants__summoner=self)
@@ -167,6 +178,10 @@ class Match(models.Model):
 
     class Meta:
         ordering = ['-game_start']
+        indexes = [
+            models.Index(fields=['-game_start'], name='match_game_start_idx'),
+            models.Index(fields=['new_match'], name='match_new_match_idx'),
+        ]
 
 
 class Participant(models.Model):
@@ -200,6 +215,12 @@ class Participant(models.Model):
     win = models.BooleanField()
     game_name = models.CharField(max_length=50)
 
+    class Meta:
+        indexes = [
+            # Every profile page joins participants by summoner, then by match.
+            models.Index(fields=['summoner', 'match'], name='participant_summoner_match_idx'),
+        ]
+
     def match_result(self):
         if self.win:
             return "Victory"
@@ -231,19 +252,6 @@ class SummonerChampionStats(models.Model):
     def __str__(self):
         return f"stats for {self.summoner.game_name}:{self.champion.name} in {self.year}"
 
-    def update_stats(self, participant: Participant, match: Match):
-        # F() expressions make the database do the addition, so concurrent workers can't lose updates.
-        SummonerChampionStats.objects.filter(pk=self.pk).update(
-            total_played=F('total_played') + 1,
-            duration_played=F('duration_played') + match.game_duration,
-            total_creep_score=F('total_creep_score') + participant.creep_score,
-            total_wins=F('total_wins') + int(participant.win),
-            total_losses=F('total_losses') + int(not participant.win),
-            total_kills=F('total_kills') + participant.kills,
-            total_deaths=F('total_deaths') + participant.deaths,
-            total_assists=F('total_assists') + participant.assists,
-        )
-
 
 class AccountStats(models.Model):
     summoner = models.ForeignKey(Summoner, on_delete=models.CASCADE, related_name='account_stats')
@@ -267,19 +275,6 @@ class AccountStats(models.Model):
         hit_rate = (self.snowball_hits / self.snowballs_thrown * 100) if self.snowballs_thrown > 0 else 0
         return  f"{int(round(hit_rate))}%"
 
-    def update_stats(self, participant: Participant, snowballs):
-        snowball_hits, snowballs_thrown = snowballs
-        AccountStats.objects.filter(pk=self.pk).update(
-            total_played=F('total_played') + 1,
-            total_wins=F('total_wins') + int(participant.win),
-            total_losses=F('total_losses') + int(not participant.win),
-            total_kills=F('total_kills') + participant.kills,
-            total_deaths=F('total_deaths') + participant.deaths,
-            total_assists=F('total_assists') + participant.assists,
-            snowballs_thrown=F('snowballs_thrown') + snowballs_thrown,
-            snowball_hits=F('snowball_hits') + snowball_hits,
-        )
-
 
 class ChampionStatsPatch(models.Model):
     champion = models.ForeignKey(Champion, on_delete=models.CASCADE, related_name='stats')
@@ -290,13 +285,7 @@ class ChampionStatsPatch(models.Model):
 
     class Meta:
         unique_together = ('champion', 'patch')
+        indexes = [models.Index(fields=['patch'], name='champstats_patch_idx')]
 
     def __str__(self):
         return f"Stats {self.champion}:{self.patch}"
-
-    def update_stats(self, participant: Participant):
-        ChampionStatsPatch.objects.filter(pk=self.pk).update(
-            total_played=F('total_played') + 1,
-            total_wins=F('total_wins') + int(participant.win),
-            total_losses=F('total_losses') + int(not participant.win),
-        )

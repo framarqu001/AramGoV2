@@ -1,19 +1,24 @@
+import io
 from datetime import datetime, timedelta, timezone as dt_timezone
 from unittest.mock import MagicMock, patch
 
 import requests
 from django.core.cache import cache
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
+from django.utils import timezone
 from riotwatcher import ApiError
 
 from AramGoV2.util import current_patch
 from match_history.models import (
-    AccountStats, Champion, ChampionStatsPatch, Item, Match, Participant, Summoner, SummonerChampionStats,
-    SummonerSpell,
+    AccountStats, Champion, ChampionStatsPatch, Item, Match, Participant, ProfileIcon, Rune, Summoner,
+    SummonerChampionStats, SummonerSpell,
 )
-from match_history.tasks import process_matches
+from match_history.tasks import process_matches, recover_stuck_imports, refresh_active_summoners
 from match_history.util.populate_data import MatchManager, _convert_stamp
+from match_history.util.riot import RiotAuthError, call_riot
 
 GAME_START_MS = 1_725_000_000_000  # 2024-08-30
 
@@ -138,10 +143,36 @@ class MatchManagerTests(StaticDataMixin, TestCase):
         self.main.refresh_from_db()
         self.assertTrue(self.main.being_parsed)
 
-    def test_unknown_champion_is_skipped_not_fatal(self):
+    @patch("match_history.util.populate_data.refresh_static_data")
+    def test_unknown_champion_triggers_one_asset_refresh_then_is_skipped(self, refresh):
         self.participants[3]["championName"] = "BrandNewChamp"
         self.manager._save_match("NA1_1", make_match_info("NA1_1", self.participants))
         self.assertEqual(Participant.objects.filter(match_id="NA1_1").count(), 9)
+        self.manager._save_match("NA1_2", make_match_info("NA1_2", self.participants))
+        refresh.assert_called_once()
+
+    @patch("match_history.util.populate_data.refresh_static_data")
+    def test_new_champion_is_picked_up_after_asset_refresh(self, refresh):
+        self.participants[3]["championName"] = "BrandNewChamp"
+        refresh.side_effect = lambda: Champion.objects.create(
+            champion_id="BrandNewChamp", name="New", title="t", image_path="n.png", splash_image_path="n.jpg")
+        self.manager._save_match("NA1_1", make_match_info("NA1_1", self.participants))
+        self.assertEqual(Participant.objects.filter(match_id="NA1_1").count(), 10)
+
+    def test_saving_a_match_uses_a_bounded_number_of_queries(self):
+        self.manager._load_lookups()
+        # 10 players x 3 stat rows (each a single UPDATE once the rows exist) plus a handful of bulk queries.
+        self.manager._save_match("NA1_0", make_match_info("NA1_0", self.participants))
+        with CaptureQueriesContext(connection) as queries:
+            self.manager._save_match("NA1_1", make_match_info("NA1_1", self.participants))
+        self.assertLessEqual(len(queries), 45)  # was ~150-200 before the bulk rewrite
+
+    def test_bad_api_key_stops_the_import_instead_of_skipping_every_match(self):
+        self.manager._get_all = MagicMock(return_value=["NA1_1"])
+        self.manager._watcher = MagicMock()
+        self.manager._watcher.match.by_id.side_effect = ApiError("401", response=MagicMock(status_code=401))
+        with self.assertRaises(RiotAuthError):
+            self.manager.process_matches()
 
     def test_process_matches_retries_failed_fetches_and_finishes(self):
         self.manager._get_all = MagicMock(return_value=["NA1_1"])
@@ -158,6 +189,116 @@ class MatchManagerTests(StaticDataMixin, TestCase):
         self.assertFalse(self.main.being_parsed)
         self.assertEqual(self.main.parsed_matches, 1)
         self.assertEqual(self.main.total_matches, 1)
+
+
+class RiotRetryTests(TestCase):
+    def _error(self, status, retry_after=None):
+        response = MagicMock(status_code=status, headers={"Retry-After": retry_after} if retry_after else {})
+        return ApiError(str(status), response=response)
+
+    def test_rate_limit_is_retried_after_waiting(self):
+        fn = MagicMock(side_effect=[self._error(429, "3"), self._error(503), {"ok": True}])
+        waits = []
+        self.assertEqual(call_riot(fn, sleep=waits.append), {"ok": True})
+        self.assertEqual(waits, [3.0, 4])
+
+    def test_gives_up_after_max_attempts(self):
+        fn = MagicMock(side_effect=self._error(500))
+        with self.assertRaises(ApiError):
+            call_riot(fn, sleep=lambda _: None)
+        self.assertEqual(fn.call_count, 4)
+
+    def test_not_found_and_bad_key_are_not_retried(self):
+        fn = MagicMock(side_effect=self._error(404))
+        with self.assertRaises(ApiError):
+            call_riot(fn, sleep=lambda _: None)
+        fn = MagicMock(side_effect=self._error(401))
+        with self.assertRaises(RiotAuthError):
+            call_riot(fn, sleep=lambda _: None)
+        self.assertEqual(fn.call_count, 1)
+
+    def test_network_errors_are_retried(self):
+        fn = MagicMock(side_effect=[requests.ConnectionError("reset"), "data"])
+        self.assertEqual(call_riot(fn, sleep=lambda _: None), "data")
+
+
+class ScheduledJobTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        patcher = patch("match_history.tasks.update_matches.delay")
+        self.addCleanup(patcher.stop)
+        self.update_delay = patcher.start()
+        patcher = patch("match_history.tasks.process_matches.delay")
+        self.addCleanup(patcher.stop)
+        self.process_delay = patcher.start()
+        self.process_delay.return_value.task_id = "restarted"
+
+    def test_refresh_active_summoners_only_picks_recently_viewed_stale_profiles(self):
+        now = timezone.now()
+        Summoner.objects.create(puuid="due", last_viewed=now, last_refreshed=now - timedelta(hours=1))
+        Summoner.objects.create(puuid="never", last_viewed=now)
+        Summoner.objects.create(puuid="fresh", last_viewed=now, last_refreshed=now)
+        Summoner.objects.create(puuid="forgotten", last_viewed=now - timedelta(days=30))
+        Summoner.objects.create(puuid="importing", last_viewed=now, being_parsed=True)
+        self.assertEqual(refresh_active_summoners(), 2)
+        self.assertEqual({c.args[0] for c in self.update_delay.call_args_list}, {"due", "never"})
+        # Running again right away queues nothing (cooldown).
+        self.assertEqual(refresh_active_summoners(), 0)
+
+    def test_stuck_imports_are_restarted_then_given_up_on(self):
+        long_ago = timezone.now() - timedelta(hours=3)
+        Summoner.objects.create(puuid="stuck", being_parsed=True, parse_started_at=long_ago)
+        Summoner.objects.create(puuid="legacy", being_parsed=True)
+        Summoner.objects.create(puuid="running", being_parsed=True, parse_started_at=timezone.now())
+        self.assertEqual(recover_stuck_imports(), 2)
+        self.assertEqual({c.args[0] for c in self.process_delay.call_args_list}, {"stuck", "legacy"})
+        self.assertEqual(Summoner.objects.get(puuid="stuck").task_id, "restarted")
+
+        for _ in range(3):
+            Summoner.objects.filter(puuid="stuck").update(parse_started_at=long_ago)
+            recover_stuck_imports()
+        self.assertFalse(Summoner.objects.get(puuid="stuck").being_parsed)
+
+
+class PopulateAssetsTests(TestCase):
+    PAYLOADS = {
+        "champion": {"data": {"Ahri": {"id": "Ahri", "name": "Ahri", "title": "fox", "image": {"full": "Ahri.png"}}}},
+        "item": {"data": {"1001": {"name": "Boots", "image": {"full": "1001.png"}}}},
+        "profileicon": {"data": {str(i): {"image": {"full": f"{i}.png"}} for i in range(1000)}},
+        "summoner": {"data": {"SummonerFlash": {"key": "4", "name": "Flash", "image": {"full": "f.png"}}}},
+        "runesReforged": [{"id": 8000, "name": "Precision", "icon": "p.png",
+                           "slots": [{"runes": [{"id": 8005, "name": "Press the Attack", "icon": "pta.png"}]}]}],
+    }
+
+    def setUp(self):
+        cache.clear()
+
+    def _fetch(self, url):
+        return self.PAYLOADS[url.rsplit("/", 1)[1].removesuffix(".json")]
+
+    @patch("match_history.management.commands.populate_assets.refresh_patch", return_value="16.24.1")
+    def test_loads_everything_in_bulk_and_is_idempotent(self, _patch):
+        from django.core.management import call_command
+        from match_history.management.commands.populate_assets import Command
+        with patch.object(Command, "fetch", side_effect=self._fetch):
+            with CaptureQueriesContext(connection) as queries:
+                call_command("populate_assets", stdout=io.StringIO())
+            self.assertLessEqual(len(queries), 10)  # a few bulk statements, not one per row (was ~7,000)
+            self.PAYLOADS["champion"]["data"]["Ahri"]["title"] = "the Nine-Tailed Fox"
+            cache.delete("ASSETS_PATCH")
+            call_command("populate_assets", stdout=io.StringIO())
+        self.assertEqual(Champion.objects.get(pk="Ahri").title, "the Nine-Tailed Fox")
+        self.assertEqual(ProfileIcon.objects.count(), 1000)
+        self.assertEqual(Rune.objects.count(), 2)
+
+    @patch("match_history.management.commands.populate_assets.refresh_patch", return_value="16.24.1")
+    def test_if_changed_skips_a_patch_already_loaded(self, _patch):
+        from django.core.management import call_command
+        from match_history.management.commands.populate_assets import Command
+        with patch.object(Command, "fetch", side_effect=self._fetch) as fetch:
+            call_command("populate_assets", if_changed=True, stdout=io.StringIO())
+            call_command("populate_assets", if_changed=True, stdout=io.StringIO())
+        self.assertEqual(fetch.call_count, 5)
 
 
 class TaskTests(TestCase):
@@ -178,7 +319,18 @@ class ViewTests(StaticDataMixin, TestCase):
         cache.clear()
         self.create_static_data()
         self.main = Summoner.objects.create(puuid="main", game_name="Main Guy", tag_line="NA1",
-                                            normalized_game_name="mainguy", normalized_tag_line="na1")
+                                            normalized_game_name="mainguy", normalized_tag_line="na1",
+                                            last_refreshed=timezone.now())
+        # Never run real imports from view tests.
+        self.update_delay = self._patch("match_history.tasks.update_matches.delay")
+        self.update_delay.return_value.id = "update-task"
+        self.process_delay = self._patch("match_history.tasks.process_matches.delay")
+        self.process_delay.return_value.task_id = "task-1"
+
+    def _patch(self, target):
+        patcher = patch(target)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
 
     def _add_match(self, match_id, minutes_ago, include_main=True, champion=None):
         match = Match.objects.create(match_id=match_id,
@@ -221,29 +373,81 @@ class ViewTests(StaticDataMixin, TestCase):
         self.assertEqual(mock_manager.return_value.create_summoner.call_count, 1)
 
     @patch("match_history.views.SummonerManager")
-    def test_expired_api_key_is_not_cached_as_not_found(self, mock_manager):
+    def test_expired_api_key_shows_riot_unavailable_page(self, mock_manager):
         mock_manager.return_value.create_summoner.side_effect = ApiError("401", response=MagicMock(status_code=401))
         url = reverse("match_history:details", args=["somebody", "na1"])
-        self.client.get(url)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 503)
+        self.assertContains(response, "try again in a few minutes", status_code=503)
+        # Not remembered as "not found": once the outage window passes, the lookup is retried.
+        self.assertIsNone(cache.get("summoner-miss-somebody-na1"))
+        cache.delete("riot-api-down")
         self.client.get(url)
         self.assertEqual(mock_manager.return_value.create_summoner.call_count, 2)
 
-    @patch("match_history.views.process_matches")
     @patch("match_history.views.SummonerManager")
-    def test_new_summoner_starts_import(self, mock_manager, mock_task):
+    def test_riot_outage_stops_further_api_calls_briefly(self, mock_manager):
+        mock_manager.return_value.create_summoner.side_effect = ApiError("403", response=MagicMock(status_code=403))
+        self.client.get(reverse("match_history:details", args=["one", "na1"]))
+        self.client.get(reverse("match_history:details", args=["two", "na1"]))
+        self.assertEqual(mock_manager.return_value.create_summoner.call_count, 1)
+
+    @patch("match_history.views.SummonerManager")
+    def test_search_with_expired_key_shows_riot_unavailable_page(self, mock_manager):
+        mock_manager.return_value.create_summoner.side_effect = ApiError("401", response=MagicMock(status_code=401))
+        response = self.client.post(reverse("match_history:summoner"), {"full_name": "lowkeysavagé#NA1"})
+        self.assertEqual(response.status_code, 503)
+
+    @patch("match_history.views.SummonerManager")
+    def test_new_lookups_are_rate_limited_per_ip(self, mock_manager):
+        mock_manager.return_value.create_summoner.side_effect = ApiError("404", response=MagicMock(status_code=404))
+        codes = [self.client.get(reverse("match_history:details", args=[f"name{i}", "na1"])).status_code
+                 for i in range(12)]
+        self.assertEqual(codes[:10], [404] * 10)
+        self.assertEqual(codes[10:], [429, 429])
+        # Players already in the database are still served.
+        self.assertNotEqual(self.client.get(reverse("match_history:details", args=["mainguy", "na1"])).status_code, 429)
+
+    def test_invalid_riot_ids_never_reach_riot(self):
+        with patch("match_history.views.SummonerManager") as mock_manager:
+            for full_name in ["no tag here", "a#b#c", "#NA1", "name#", "x" * 40 + "#NA1", "name#NA1!!"]:
+                response = self.client.post(reverse("match_history:summoner"), {"full_name": full_name})
+                self.assertEqual(response.status_code, 400, full_name)
+            self.assertEqual(self.client.get(reverse("match_history:details", args=["x" * 40, "na1"])).status_code, 404)
+            mock_manager.assert_not_called()
+
+    @patch("match_history.views.SummonerManager")
+    def test_new_summoner_starts_import(self, mock_manager):
         new = Summoner.objects.create(puuid="new", game_name="New", tag_line="NA1", normalized_game_name="new",
                                       normalized_tag_line="na1", being_parsed=True)
         Summoner.objects.filter(pk=new.pk).update(normalized_game_name="")  # not findable by name yet
         mock_manager.return_value.create_summoner.return_value = new
-        mock_task.delay.return_value.task_id = "task-1"
         response = self.client.get(reverse("match_history:details", args=["new", "na1"]))
         self.assertEqual(response.status_code, 200)
-        mock_task.delay.assert_called_once_with("new")
-        self.assertEqual(Summoner.objects.get(puuid="new").task_id, "task-1")
+        self.process_delay.assert_called_once_with("new")
+        saved = Summoner.objects.get(puuid="new")
+        self.assertEqual(saved.task_id, "task-1")
+        self.assertIsNotNone(saved.parse_started_at)
 
-    @patch("match_history.views.update_matches")
-    def test_update_cooldown_is_per_summoner_not_per_session(self, mock_task):
-        mock_task.delay.return_value.id = "t"
+    def test_viewing_a_stale_profile_refreshes_it_automatically(self):
+        Summoner.objects.filter(pk="main").update(last_refreshed=timezone.now() - timedelta(hours=2))
+        self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
+        self.update_delay.assert_called_once_with("main")
+        self.assertIsNotNone(Summoner.objects.get(pk="main").last_viewed)
+        # Reloading doesn't queue another refresh during the cooldown.
+        self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
+        self.assertEqual(self.update_delay.call_count, 1)
+
+    def test_viewing_a_fresh_profile_does_not_refresh(self):
+        self.client.get(reverse("match_history:details", args=["mainguy", "na1"]))
+        self.update_delay.assert_not_called()
+
+    def test_healthz(self):
+        response = self.client.get(reverse("match_history:healthz"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"database": "ok", "cache": "ok"})
+
+    def test_update_cooldown_is_per_summoner_not_per_session(self):
         url = reverse("match_history:update")
         self.assertEqual(self.client.post(url, {"summoner_id": "main"}).status_code, 202)
         self.client.cookies.clear()
@@ -257,6 +461,3 @@ class ViewTests(StaticDataMixin, TestCase):
         self.assertEqual(response.context["patch"], "14.17")
         self.assertEqual(response.context["champion_query"][0][1][1], 7)
 
-    def test_summoner_search_with_bad_input_is_404(self):
-        response = self.client.post(reverse("match_history:summoner"), {"full_name": "no tag here"})
-        self.assertEqual(response.status_code, 404)

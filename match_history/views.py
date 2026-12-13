@@ -1,28 +1,91 @@
 import logging
-import time
+
+import requests
 from collections import Counter
 
 from django.core.cache import cache
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
+from django.db import connection
 from django.db.models import Prefetch
 from django.http import Http404, HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import render
 from django.template.loader import render_to_string
 from django.urls import reverse
+from django.utils import timezone
 from django.views.decorators.http import require_POST
 from riotwatcher import ApiError
 
 from match_history.models import (
     AccountStats, ChampionStatsPatch, Match, Participant, Summoner, SummonerChampionStats, patch_sort_key,
 )
-from match_history.tasks import process_matches, update_matches
+from match_history.tasks import AUTO_REFRESH_AFTER, queue_full_import, queue_update
 from match_history.util.populate_data import SummonerManager, normalize
+from match_history.util.riot import RiotAuthError
 
 logger = logging.getLogger(__name__)
 
 MATCHES_PER_PAGE = 10
-UPDATE_COOLDOWN_SECONDS = 600
 NOT_FOUND_CACHE_SECONDS = 60 * 60  # remember unknown Riot IDs so bots can't burn API quota
+RIOT_DOWN_CACHE_SECONDS = 60  # after an auth/5xx error, stop calling Riot for a minute
+
+# Per-IP limits on requests that cost Riot API calls or queue Celery work: (max requests, window seconds)
+LOOKUP_RATE_LIMIT = (10, 60)
+UPDATE_RATE_LIMIT = (5, 60)
+
+# Riot IDs: game name 3-16 characters, tag 3-5. Allow some slack but refuse obvious junk.
+MAX_GAME_NAME_LENGTH = 32
+MAX_TAG_LENGTH = 8
+
+NOT_FOUND_MESSAGE = "We couldn't find that summoner. Check the name and tag, for example Name#NA1."
+BAD_ID_MESSAGE = "Enter a Riot ID with a tag, for example Name#NA1."
+RIOT_DOWN_MESSAGE = "Riot's servers aren't responding right now. Please try again in a few minutes."
+SLOW_DOWN_MESSAGE = "Too many searches. Please wait a minute and try again."
+
+
+class RiotUnavailable(Exception):
+    """Riot's API refused or failed the request (expired key, rate limit, outage)."""
+
+
+class SummonerNotFound(Exception):
+    pass
+
+
+class RateLimited(Exception):
+    pass
+
+
+def _error_page(request, status, message):
+    response = render(request, "match_history/exception.html", {'type': str(status), 'error': message})
+    response.status_code = status
+    return response
+
+
+def _client_ip(request):
+    # nginx is the only thing in front of Django and sets REMOTE_ADDR to the real client address.
+    return request.META.get('REMOTE_ADDR', 'unknown')
+
+
+def _over_rate_limit(request, bucket, limit):
+    max_requests, window = limit
+    key = f"ratelimit-{bucket}-{_client_ip(request)}"
+    if cache.add(key, 1, timeout=window):
+        return False
+    try:
+        count = cache.incr(key)
+    except ValueError:  # expired between add() and incr()
+        cache.set(key, 1, timeout=window)
+        return False
+    return count > max_requests
+
+
+def _parse_riot_id(game_name, tag):
+    """Normalize a Riot ID, or return None if it can't be a real one."""
+    game_name, tag = normalize(game_name), normalize(tag)
+    if not (0 < len(game_name) <= MAX_GAME_NAME_LENGTH and 0 < len(tag) <= MAX_TAG_LENGTH):
+        return None
+    if any(ch in game_name + tag for ch in '#/\\?%') or not tag.isalnum():
+        return None
+    return game_name, tag
 
 
 def home(request):
@@ -42,9 +105,7 @@ def handlerException(request, exception=None):
         status, message = 400, "Bad Request"
     if status != 404:
         logger.warning("Error page %s for %s: %r", status, request.path, exception)
-    response = render(request, "match_history/exception.html", {'type': str(status), 'error': message})
-    response.status_code = status
-    return response
+    return _error_page(request, status, message)
 
 
 @require_POST
@@ -52,28 +113,30 @@ def update(request):
     summoner_id = request.POST.get('summoner_id')
     if not summoner_id:
         return JsonResponse({'error': 'Summoner ID is required'}, status=400)
-    if not Summoner.objects.filter(puuid=summoner_id).exists():
+    if len(summoner_id) > 100 or not Summoner.objects.filter(puuid=summoner_id).exists():
         return JsonResponse({'error': 'Unknown summoner'}, status=404)
+    if _over_rate_limit(request, "update", UPDATE_RATE_LIMIT):
+        return JsonResponse({'error': SLOW_DOWN_MESSAGE, 'remaining_cooldown': UPDATE_RATE_LIMIT[1]}, status=429)
 
-    # Keyed on the summoner alone, so clearing cookies doesn't skip the cooldown.
-    cache_key = f'update-cooldown-{summoner_id}'
-    current_time = time.time()
-    last_update_time = cache.get(cache_key)
-    if last_update_time:
-        remaining_cooldown = UPDATE_COOLDOWN_SECONDS - (current_time - last_update_time)
-        if remaining_cooldown > 0:
-            return JsonResponse({
-                'error': 'Cooldown active. Please wait.',
-                'remaining_cooldown': int(remaining_cooldown)
-            }, status=429)
-
-    cache.set(cache_key, current_time, timeout=UPDATE_COOLDOWN_SECONDS)
-    task = update_matches.delay(summoner_id)
+    task, remaining_cooldown = queue_update(summoner_id)
+    if task is None:
+        return JsonResponse({'error': 'Cooldown active. Please wait.', 'remaining_cooldown': remaining_cooldown},
+                            status=429)
     return JsonResponse({'task_id': task.id}, status=202)
 
 
 def details(request, game_name: str, tag: str):
-    summoner = _find_or_import_summoner(game_name, tag)
+    riot_id = _parse_riot_id(game_name, tag)
+    if riot_id is None:
+        return _error_page(request, 404, NOT_FOUND_MESSAGE)
+    try:
+        summoner = _find_or_import_summoner(request, *riot_id)
+    except SummonerNotFound:
+        return _error_page(request, 404, NOT_FOUND_MESSAGE)
+    except RiotUnavailable:
+        return _error_page(request, 503, RIOT_DOWN_MESSAGE)
+    except RateLimited:
+        return _error_page(request, 429, SLOW_DOWN_MESSAGE)
 
     if summoner.being_parsed:
         return render(request, 'match_history/details.html', {"task_id": summoner.task_id, "summoner": summoner})
@@ -82,6 +145,8 @@ def details(request, game_name: str, tag: str):
     section = request.GET.get('section')
     if is_ajax and section == 'update':
         return update_page(summoner)
+    if not is_ajax:
+        _note_profile_view(summoner)
 
     paginator = Paginator(_get_match_queryset(summoner), MATCHES_PER_PAGE)
     page_number = request.GET.get('page', 1)
@@ -94,6 +159,9 @@ def details(request, game_name: str, tag: str):
         return render(request, 'match_history/match_list.html', {"matches": _build_match_rows(summoner, page)})
 
     page_obj = paginator.get_page(page_number)
+    # A full page shows every game, so none are "new" for the Update button any more
+    # (background refreshes mark the games they add as new).
+    Match.objects.filter(participants__summoner=summoner, new_match=True).update(new_match=False)
     summoner_champion_stats = list(_get_champions_queryset(summoner))
     main_champ = summoner_champion_stats[0].champion if summoner_champion_stats else None
 
@@ -113,15 +181,20 @@ def summoner(request):
         return HttpResponseRedirect(reverse("match_history:home"))
 
     full_name = request.POST.get('full_name') or ''
-    try:
-        game_name, tag = normalize(full_name).split("#")
-    except ValueError:
-        raise Http404("This Page Does Not Exist")
-    if not game_name or not tag:
-        raise Http404("This Page Does Not Exist")
+    parts = full_name.split("#")
+    riot_id = _parse_riot_id(*parts) if len(parts) == 2 else None
+    if riot_id is None:
+        return _error_page(request, 400, BAD_ID_MESSAGE)
 
-    _find_or_import_summoner(game_name, tag)
-    return HttpResponseRedirect(reverse("match_history:details", args=[game_name, tag]))
+    try:
+        _find_or_import_summoner(request, *riot_id)
+    except SummonerNotFound:
+        return _error_page(request, 404, NOT_FOUND_MESSAGE)
+    except RiotUnavailable:
+        return _error_page(request, 503, RIOT_DOWN_MESSAGE)
+    except RateLimited:
+        return _error_page(request, 429, SLOW_DOWN_MESSAGE)
+    return HttpResponseRedirect(reverse("match_history:details", args=riot_id))
 
 
 def champions(request):
@@ -155,37 +228,77 @@ def update_page(summoner):
     return JsonResponse(data)
 
 
-def _find_or_import_summoner(game_name, tag):
-    """Return the summoner for a Riot ID, starting a full import if we've never seen them.
+def _find_or_import_summoner(request, game_name, tag):
+    """Return the summoner for a normalized Riot ID, starting a full import if we've never seen them.
 
-    Raises Http404 if Riot doesn't know the ID either. Misses are cached so repeated requests
+    Raises SummonerNotFound if Riot doesn't know the ID, RiotUnavailable if Riot's API failed, and
+    RateLimited if this client is making too many new lookups. Misses are cached so repeated requests
     for made-up names don't hit the Riot API.
     """
-    game_name, tag = normalize(game_name), normalize(tag)
     summoner = Summoner.objects.filter(normalized_game_name=game_name, normalized_tag_line=tag).first()
     if summoner:
         return summoner
 
     miss_key = f"summoner-miss-{game_name}-{tag}"
     if cache.get(miss_key):
-        raise Http404("This Page Does Not Exist")
+        raise SummonerNotFound()
+    if cache.get("riot-api-down"):
+        raise RiotUnavailable()
+    if _over_rate_limit(request, "lookup", LOOKUP_RATE_LIMIT):
+        raise RateLimited()
 
     try:
-        summoner = SummonerManager("americas", "na1").create_summoner(game_name, tag)
+        # attempts=1: a visitor gets an answer now; background imports do the retrying.
+        summoner = SummonerManager("americas", "na1", attempts=1).create_summoner(game_name, tag)
+    except RiotAuthError as err:
+        logger.error("Riot rejected the API key looking up %s#%s: %s", game_name, tag, err)
+        cache.set("riot-api-down", True, timeout=RIOT_DOWN_CACHE_SECONDS)
+        raise RiotUnavailable()
     except ApiError as err:
         status = getattr(getattr(err, "response", None), "status_code", None)
         if status == 404:
             logger.info("%s#%s not found on Riot servers", game_name, tag)
             cache.set(miss_key, True, timeout=NOT_FOUND_CACHE_SECONDS)
-        else:
-            # 401/403 = expired or invalid RIOT_API_KEY, 429 = rate limited. Don't remember these as "not found".
-            logger.error("Riot API error %s looking up %s#%s: %s", status, game_name, tag, err)
-        raise Http404("This Page Does Not Exist")
+            raise SummonerNotFound()
+        # 401/403 = expired or invalid RIOT_API_KEY, 429 = rate limited, 5xx = Riot outage.
+        logger.error("Riot API error %s looking up %s#%s: %s", status, game_name, tag, err)
+        if status in (401, 403) or (status or 0) >= 500:
+            cache.set("riot-api-down", True, timeout=RIOT_DOWN_CACHE_SECONDS)
+        raise RiotUnavailable()
+    except requests.RequestException as err:
+        logger.error("Could not reach Riot API looking up %s#%s: %s", game_name, tag, err)
+        raise RiotUnavailable()
 
-    task = process_matches.delay(summoner.puuid)
-    Summoner.objects.filter(pk=summoner.pk).update(task_id=task.task_id)
-    summoner.task_id = task.task_id
+    queue_full_import(summoner)
     return summoner
+
+
+def _note_profile_view(summoner):
+    """Remember that this profile is being looked at, which keeps it on the automatic refresh schedule.
+    If its games are more than 30 minutes old, start pulling new ones in the background right away."""
+    now = timezone.now()
+    if cache.add(f"viewed-{summoner.pk}", True, timeout=10 * 60):  # at most one write per 10 minutes
+        Summoner.objects.filter(pk=summoner.pk).update(last_viewed=now)
+    if summoner.last_refreshed is None or now - summoner.last_refreshed > AUTO_REFRESH_AFTER:
+        queue_update(summoner.puuid)
+
+
+def healthz(request):
+    """For uptime monitors and Docker: 200 if the database and Redis answer, 503 otherwise."""
+    checks = {}
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+        checks["database"] = "ok"
+    except Exception as err:
+        checks["database"] = f"error: {type(err).__name__}"
+    try:
+        cache.set("healthz", "ok", timeout=10)
+        checks["cache"] = "ok" if cache.get("healthz") == "ok" else "error"
+    except Exception as err:
+        checks["cache"] = f"error: {type(err).__name__}"
+    healthy = all(value == "ok" for value in checks.values())
+    return JsonResponse(checks, status=200 if healthy else 503)
 
 
 def _match_prefetch():
