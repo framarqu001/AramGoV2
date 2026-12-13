@@ -1,7 +1,7 @@
 
 services:
   pgdb:
-    image: postgres
+    image: postgres:16
     restart: always
     volumes:
       - postgres-data:/var/lib/postgresql/data

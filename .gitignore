@@ -129,3 +129,6 @@ dmypy.json
 .pyre/
 
 /data
+
+# macOS
+.DS_Store

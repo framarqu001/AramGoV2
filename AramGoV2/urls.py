@@ -17,7 +17,6 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import include, path
 from django.conf import settings
-from debug_toolbar.toolbar import debug_toolbar_urls
 from django.conf.urls.static import static
 
 handler404 = 'match_history.views.handlerException'
@@ -29,7 +28,8 @@ urlpatterns = [
     path("", include("match_history.urls")),
     path('celery-progress/', include('celery_progress.urls')),
 ]
-if not settings.TESTING:
+if settings.DEBUG_TOOLBAR_ENABLED:
+    from debug_toolbar.toolbar import debug_toolbar_urls
     urlpatterns += debug_toolbar_urls()
 
 if settings.DEBUG:

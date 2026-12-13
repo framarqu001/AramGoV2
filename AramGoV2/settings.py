@@ -13,8 +13,6 @@ import os
 import sys
 from pathlib import Path
 
-import AramGoV2
-
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -22,22 +20,22 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/4.2/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!s
+# SECURITY WARNING: keep the secret key used in production secret!
 SECRET_KEY = os.environ.get('SECRET_KEY')
 
+# SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DEBUG', '0') == '1'
 
-
-
-# SECURITY WARNING: don't run with debug turned on in production!
+TESTING = len(sys.argv) > 1 and sys.argv[1] == 'test'
 
 ALLOWED_HOSTS = os.getenv('DJANGO_ALLOWED_HOSTS', 'localhost').split(',')
 
 RIOT_API_KEY = os.getenv('RIOT_API_KEY')
 
 CSRF_TRUSTED_ORIGINS = ["https://aram-go.com", "https://www.aram-go.com"]
-SESSION_COOKIE_SECURE = True
-CSRF_COOKIE_SECURE = True
+# Secure cookies in production; plain http in local development would otherwise drop them.
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
 
 
 # Application definition
@@ -48,10 +46,8 @@ INSTALLED_APPS = [
     'django.contrib.contenttypes',
     'django.contrib.sessions',
     'django.contrib.messages',
-    'livereload',
     'django.contrib.staticfiles',
     "match_history.apps.MatchHistoryConfig",
-    "debug_toolbar",
     'django_celery_results',
     'celery_progress'
 ]
@@ -63,10 +59,18 @@ MIDDLEWARE = [
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
-    "debug_toolbar.middleware.DebugToolbarMiddleware",
-    'livereload.middleware.LiveReloadScript',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
+
+# Development-only tools: never loaded in production or tests.
+DEBUG_TOOLBAR_ENABLED = DEBUG and not TESTING
+if DEBUG_TOOLBAR_ENABLED:
+    # livereload must come before staticfiles so its runserver command wins.
+    INSTALLED_APPS.insert(INSTALLED_APPS.index('django.contrib.staticfiles'), 'livereload')
+    INSTALLED_APPS.append('debug_toolbar')
+    MIDDLEWARE.insert(MIDDLEWARE.index('django.contrib.messages.middleware.MessageMiddleware') + 1,
+                      'debug_toolbar.middleware.DebugToolbarMiddleware')
+    MIDDLEWARE.append('livereload.middleware.LiveReloadScript')
 
 ROOT_URLCONF = 'AramGoV2.urls'
 TEMPLATES = [
@@ -93,16 +97,21 @@ WSGI_APPLICATION = 'AramGoV2.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/4.2/ref/settings/#databases
 
+# Credentials come only from the environment (see .env-sample).
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
-        'NAME': os.getenv('POSTGRES_NAME', "AramGo"),
-        'USER': os.getenv('POSTGRES_USER', 'steven'),
-        'PASSWORD': os.getenv('POSTGRES_PASSWORD', 'steven2020'),
-        'HOST': 'pgdb',
-        'PORT': '5432',
+        'NAME': os.getenv('POSTGRES_NAME', 'AramGo'),
+        'USER': os.getenv('POSTGRES_USER', ''),
+        'PASSWORD': os.getenv('POSTGRES_PASSWORD', ''),
+        'HOST': os.getenv('POSTGRES_HOST', 'pgdb'),
+        'PORT': os.getenv('POSTGRES_PORT', '5432'),
     }
 }
+
+# Lets the test suite run without Postgres: USE_SQLITE=1 python manage.py test
+if os.getenv('USE_SQLITE') == '1':
+    DATABASES['default'] = {'ENGINE': 'django.db.backends.sqlite3', 'NAME': BASE_DIR / 'db.sqlite3'}
 
 
 # Password validation
@@ -153,7 +162,8 @@ INTERNAL_IPS = [
 LIVERELOAD_HOST = '0.0.0.0'
 
 CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL')
-CELERY_RESULT_BACKEND = os.getenv('CELERY_BACKEND_URL')
+# docker-compose passes CELERY_RESULT_BACKEND; CELERY_BACKEND_URL is the old name, kept for compatibility.
+CELERY_RESULT_BACKEND = os.getenv('CELERY_RESULT_BACKEND') or os.getenv('CELERY_BACKEND_URL')
 
 
 CELERY_ACCEPT_CONTENT = ['json']
@@ -164,17 +174,24 @@ CELERY_WORKER_CONCURRENCY = 1
 CACHES = {
     'default': {
         'BACKEND': 'django.core.cache.backends.redis.RedisCache',
-        'LOCATION': os.getenv('CELERY_BROKER_URL', 'redis://redis:6379'),
+        'LOCATION': os.getenv('CELERY_BROKER_URL') or 'redis://redis:6379',
     }
+}
+if TESTING:
+    CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}}
+    CELERY_TASK_ALWAYS_EAGER = True
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {'console': {'class': 'logging.StreamHandler'}},
+    'root': {'handlers': ['console'], 'level': 'INFO'},
+    'loggers': {
+        'django': {'handlers': ['console'], 'level': os.getenv('DJANGO_LOG_LEVEL', 'INFO'), 'propagate': False},
+    },
 }
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/4.2/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
-
-TESTING = "AramGoV2" in sys.argv
-
-if TESTING:
-    INSTALLED_APPS.remove("debug_toolbar")
-    MIDDLEWARE.remove("debug_toolbar.middleware.DebugToolbarMiddleware")
