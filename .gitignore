@@ -132,3 +132,6 @@ dmypy.json
 
 # macOS
 .DS_Store
+
+# The frontend has its own src/lib folder (the Python "lib/" rule above would hide it)
+!frontend/src/lib/
